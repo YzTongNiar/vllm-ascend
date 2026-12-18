@@ -113,3 +113,59 @@ def commit_node_pages(Desc, Staging, Active, CBLOCK: tl.constexpr = BYTE_BLOCK):
                 offset = begin + lanes
                 value = tl.load(Staging + stage + r * size + offset, offset < size, other=0)
                 tl.store(target + r * stride + offset, value, offset < size)
+
+
+@triton.jit
+def commit_node_rows_direct(
+    Desc,
+    Ancestors,
+    Depths,
+    Starts,
+    Winners,
+    Active,
+    MAX_Q: tl.constexpr,
+    CBLOCK: tl.constexpr = BYTE_BLOCK,
+):
+    """Write only the accepted chain rows directly into target KV pages.
+
+    Safe whenever original KV compaction is a no-op (e.g. DSV4.1, where SWA
+    and long-context caches are committed via node_records without in-place
+    relocation). Eliminates full-page staging and 128-row copy loops.
+    """
+    job = tl.program_id(0)
+    d = Desc + job * 10
+    req = tl.load(d + 9).to(tl.int64)
+    if not tl.load(Active + req):
+        return
+    original = tl.load(d + 0).to(tl.pointer_type(tl.uint8))
+    row_stride = tl.load(d + 1)
+    row_bytes = tl.load(d + 2)
+    rows = tl.load(d + 3)
+    node_data = tl.load(d + 4).to(tl.pointer_type(tl.uint8))
+    table = tl.load(d + 5).to(tl.pointer_type(tl.int32))
+    width = tl.load(d + 6)
+    ratio = tl.maximum(tl.load(d + 7), 1)
+    page_stride = tl.load(d + 8)
+
+    winner = tl.load(Winners + req).to(tl.int64)
+    win_depth = tl.load(Depths + winner)
+    lanes = tl.arange(0, CBLOCK)
+    for depth in range(0, MAX_Q):
+        if depth <= win_depth:
+            chosen = tl.load(Ancestors + winner * MAX_Q + depth).to(tl.int64)
+            if chosen >= 0:
+                pos = tl.load(Starts + chosen).to(tl.int64) + depth
+                if (pos + 1) % ratio == 0:
+                    position = (pos + 1) // ratio - 1
+                    col_of = position // rows
+                    row_of = position % rows
+                    if (col_of >= 0) & (col_of < width):
+                        page = tl.load(table + req * width + col_of).to(tl.int64)
+                        if page > 0:
+                            src = node_data + chosen * row_bytes
+                            dst = original + page * page_stride + row_of * row_stride
+                            for begin in range(0, row_bytes, CBLOCK):
+                                offset = begin + lanes
+                                mask = offset < row_bytes
+                                value = tl.load(src + offset, mask, other=0)
+                                tl.store(dst + offset, value, mask)

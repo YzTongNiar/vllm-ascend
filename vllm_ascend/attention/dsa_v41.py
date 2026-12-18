@@ -1513,8 +1513,16 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 build_a5_smla_metadata,
             )
 
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack as _tree_cp
+
+        _pure_tree_decode = (
+            _tree_cp._LAYOUT is not None
+            and not _tree_cp._LAYOUT.get("mixed_batch")
+            and not kwargs.get("for_capture", False)
+        )
         if (
-            self._build_query_metadata
+            not _pure_tree_decode
+            and self._build_query_metadata
             and self._supports_device_ops
             and not self._uses_a5_packed_cache
             and cache_kind in {"swa", "long_kv"}
@@ -1563,7 +1571,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 build_smla_metadata,
             )
 
-        if self._build_query_metadata and self._supports_device_ops and cache_kind == "index_k":
+        if not _pure_tree_decode and self._build_query_metadata and self._supports_device_ops and cache_kind == "index_k":
             residual = cmp_residual_buffer
 
             if self._uses_a5_packed_cache:
@@ -1640,7 +1648,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         c2_source_sin = None
         c2_metadata_group_id = None
         if (
-            self._build_compressor_metadata
+            not _pure_tree_decode
+            and self._build_compressor_metadata
             and kwargs.get("build_compressor_metadata", True)
             and cache_kind == "compressor_state"
             and positions is not None

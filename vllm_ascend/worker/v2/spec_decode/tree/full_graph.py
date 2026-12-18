@@ -103,7 +103,7 @@ class GraphNodeCommit:
         from vllm_ascend.ops.triton.spec_decode.tree.graph_commit import update_commit_descriptors
 
         self.plan, self.prefixes = plan, prefixes
-        records, total, max_rows = [], 0, 1
+        records, direct_records, total, max_rows = [], [], 0, 1
         for original, nodes, table, _, ratio in cp._unique_node_records(plan["node_records"]):
             step_ratio = ratio or 1
             size = original.element_size()
@@ -112,6 +112,20 @@ class GraphNodeCommit:
                 raise RuntimeError("Tree FULL commitment requires contiguous node rows")
             rows = original.shape[1]
             for req in range(plan["n_req"]):
+                direct_records.append(
+                    (
+                        original.data_ptr(),
+                        original.stride(1) * size,
+                        row_bytes,
+                        rows,
+                        nodes.data_ptr(),
+                        table.data_ptr(),
+                        table.shape[1],
+                        step_ratio,
+                        original.stride(0) * size,
+                        req,
+                    )
+                )
                 for page_offset in range(triton.cdiv(plan["max_q"] - 1, rows * step_ratio) + 1):
                     records.append(
                         (
@@ -137,8 +151,27 @@ class GraphNodeCommit:
         self.descriptors = torch.empty((len(records), 10), dtype=torch.int64, device=prefixes.device)
         self.enabled = torch.empty(len(records), dtype=torch.bool, device=prefixes.device)
         self.staging = torch.empty(total, dtype=torch.uint8, device=prefixes.device)
+        (self.direct_desc,) = cp._upload_metadata(
+            prefixes.device, (direct_records, torch.int64, (len(direct_records), 10)), host_buffers=plan["host_uploads"]
+        )
         self.max_rows = max_rows
         self.update_descriptors = update_commit_descriptors
+
+    def commit_direct(self, winner, active):
+        from vllm_ascend.ops.triton.spec_decode.tree.node_commit import commit_node_rows_direct
+
+        plan = self.plan
+        jobs = self.direct_desc.shape[0]
+        if jobs:
+            commit_node_rows_direct[(jobs,)](
+                self.direct_desc,
+                plan["ancestors"],
+                plan["depths"],
+                plan["start"],
+                winner,
+                active,
+                plan["max_q"],
+            )
 
     def freeze(self, winner, active):
         from vllm_ascend.ops.triton.spec_decode.tree.node_commit import freeze_node_pages
@@ -411,6 +444,7 @@ class TreePostGraph:
             self.nodes.base,
             self.nodes.descriptors,
             self.nodes.enabled,
+            self.nodes.direct_desc,
             self.nodes.staging,
         ]
         retained.extend(self.compactor._binding_scratch.values())
@@ -420,11 +454,13 @@ class TreePostGraph:
     def _run(self):
         n, compactor = self.num_reqs, self.compactor
         winner = self.target.layout["qsl"][:n].long() + self.endpoint
-        self.nodes.freeze(winner, compactor._active[:n])
         compactor._groups = compactor.bind_groups(compactor, n)
         if compactor._groups:
+            self.nodes.freeze(winner, compactor._active[:n])
             compactor._compact(n)
-        self.nodes.commit()
+            self.nodes.commit()
+        else:
+            self.nodes.commit_direct(winner, compactor._active[:n])
         c2_prepared = cp.prepare_c2_ring_commits(self.target.plan, compactor._path[:n], compactor._active[:n])
         cp.commit_c2_rings(c2_prepared)
 
