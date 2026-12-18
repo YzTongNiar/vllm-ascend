@@ -31,6 +31,23 @@ class DeepseekV41Compressor(nn.Module):
                     torch.empty(capacity, self.width, dtype=torch.bfloat16, device=self.wkv.weight.device),
                     persistent=False,
                 )
+                # Each source must retain its own projections until sampling,
+                # even after all the other source layers have run.
+                self.register_buffer(
+                    "_tree_staged_proj",
+                    torch.empty(
+                        capacity,
+                        2 * self.width,
+                        dtype=torch.float32,
+                        device=self.wkv.weight.device,
+                    ),
+                    persistent=False,
+                )
+                self.register_buffer(
+                    "_tree_emit_mask",
+                    torch.empty(capacity, dtype=torch.bool, device=self.wkv.weight.device),
+                    persistent=False,
+                )
             # Standalone unfused-reference tests may supply pages explicitly.
             if vllm_config is not None:
                 state_spec = AscendCircularBufferSpec if uses_a5_packed_cache() else CircularBufferSpec
@@ -65,6 +82,64 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
         )
         return self.norm(pooled)
+
+    def pool_projected_tree(
+        self,
+        kv,
+        scores,
+        parents,
+        depths,
+        req_ids,
+        prefix_lens,
+        ring_block_ids,
+        query_start_loc,
+    ):
+        """Return normalized node rows and an emission mask. The ring stays read-only."""
+        from vllm_ascend.ops.triton.compressor.compressor_triton import (
+            compressor_from_projected_tree,
+        )
+
+        n = kv.shape[0]
+        pooled, emit = compressor_from_projected_tree(
+            kv,
+            scores,
+            self.state_cache.kv_cache[0],
+            parents,
+            depths,
+            req_ids,
+            prefix_lens,
+            ring_block_ids,
+            query_start_loc,
+            self._tree_staged_proj[:n],
+            self._ring_pooled[:n],
+            self._tree_emit_mask[:n],
+            num_cores=self._ring_num_cores,
+        )
+        return self.norm(pooled), emit
+
+    def commit_ring_tree(
+        self,
+        accepted_node_ids,
+        accepted_lens,
+        prefix_lens,
+        ring_block_ids,
+        query_start_loc,
+    ):
+        """Commit a root-inclusive path from this source's most recent verify."""
+        from vllm_ascend.ops.triton.compressor.compressor_triton import (
+            commit_c2_ring_tree,
+        )
+
+        commit_c2_ring_tree(
+            self._tree_staged_proj,
+            self.state_cache.kv_cache[0],
+            accepted_node_ids,
+            accepted_lens,
+            prefix_lens,
+            ring_block_ids,
+            query_start_loc,
+            num_cores=self._ring_num_cores,
+        )
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
