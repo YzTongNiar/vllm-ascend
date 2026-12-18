@@ -186,10 +186,15 @@ def merge_tree_indexer_topk(
     width = max(16, triton.next_power_of_2(plan["ancestors"].shape[1]))
     emitted, _ = _visible(plan, width, ratio, nodes_only=True)
     slots = torch.cat((selected, emitted[:, 0]), dim=1)
+    import os
+    use_fast = query.device.type == "npu" and os.getenv("VLLM_TREE_P0_SHARED", "1") != "0"
+    if use_fast:
+        from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_p0 import gather_tree_rows_fast
+    gather_fn = gather_tree_rows_fast if use_fast else gather_tree_rows
     planes = []
     for cache, staged in zip(history, nodes):
         out = cache.new_empty((n, 512 + width, cache.shape[-1]))
-        planes.append(gather_tree_rows(plan, slots.unsqueeze(1), ratio, table, cache, staged, out))
+        planes.append(gather_fn(plan, slots.unsqueeze(1), ratio, table, cache, staged, out))
     return _joint_topk(query, query_scale, weights, *planes, slots)
 
 

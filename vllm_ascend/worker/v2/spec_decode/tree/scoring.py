@@ -11,6 +11,15 @@ from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbeddin
 
 def select_candidates(logits, width, *, keep_origin_chain=False):
     """Full-vocabulary normalized edge scores; IDs remain in the input vocab."""
+    import os
+    mode = os.getenv("VLLM_TREE_P1_SCORE_MODE", "off")
+    if mode != "off" and logits.device.type == "npu":
+        from vllm_ascend.ops.triton.spec_decode.tree.fused_tree_ops import (
+            fast_topk_logsumexp_triton,
+            fused_select_candidates,
+        )
+        fn = fused_select_candidates if mode == "fused" else fast_topk_logsumexp_triton
+        return fn(logits, width, keep_origin_chain=keep_origin_chain)
     log_probs = torch.log_softmax(logits.float(), dim=-1)
     scores, ids = log_probs.topk(width, dim=-1)
     if keep_origin_chain:

@@ -821,12 +821,16 @@ class AscendDSAV41Impl:
         return cache, long_nodes, keys, index_nodes
 
     @staticmethod
-    def _tree_mla_inputs(plan, workspace, q, slots, lengths, ratio, table, history, nodes):
-        """Rebase each selected list into its own 128-row PA pages.
-
-        The same scratch is reused in stream order across layers. The long
-        pages need refreshing only at the next index source.
-        """
+    def _tree_mla_inputs(plan, workspace, q, slots, lengths, ratio, table, history, nodes,
+                         *, use_shared=False, single_sequence=False):
+        """Rebase each selected list into PA pages (shared or persistent gather)."""
+        import os
+        if os.getenv("VLLM_TREE_P0_SHARED", "1") != "0":
+            from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_p0 import tree_mla_inputs
+            return tree_mla_inputs(
+                plan, workspace, q, slots, lengths, ratio, table, history, nodes,
+                use_shared=use_shared, single_sequence=single_sequence,
+            )
         from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import gather_tree_rows
 
         n, heads, dim = q.shape
@@ -840,8 +844,6 @@ class AscendDSAV41Impl:
             shared[key] = pages, page_table
         pages, page_table = shared[key]
         gather_tree_rows(plan, slots, ratio, table, history, nodes, pages)
-        # Every SWA layer shares one visibility list. The page contents
-        # change per layer, but the schedule and page addresses stay fixed.
         schedule_key = ("v41_mla", heads, dim, width, id(lengths))
         if schedule_key in shared:
             return shared[schedule_key]
@@ -885,9 +887,17 @@ class AscendDSAV41Impl:
         return shared[schedule_key]
 
     def _forward_tree(self, attn, hidden_states, metadata, output):
+        import os
         from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import (
             build_tree_swa_indices_triton,
             tree_sparse_flash_mla,
+        )
+        from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_p0 import (
+            build_tree_cmp_short_shared_indices_triton,
+            build_tree_swa_shared_indices_triton,
+        )
+        from vllm_ascend.ops.triton.spec_decode.tree.fused_tree_ops import (
+            lse_merge_and_inv_rope_triton,
         )
         from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
         from vllm_ascend.worker.v2.spec_decode.tree.node_pool import node_workspace
@@ -904,10 +914,17 @@ class AscendDSAV41Impl:
         q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
         swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
         swa_nodes = self._stage_tree_plane(plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0)
-        if "v41_swa" not in shared:
-            shared["v41_swa"] = build_tree_swa_indices_triton(plan)
+        use_p0 = os.getenv("VLLM_TREE_P0_SHARED", "1") != "0"
+        one = use_p0 and plan["n_req"] == 1 and 0 < plan["n"] <= 128
+        packed = one and (os.getenv("VLLM_TREE_P0_PACKED", "0") == "1" or plan.get("p0_single_sequence", False) is True)
+        swa_key = ("v41_swa", one)
+        if swa_key not in shared:
+            shared[swa_key] = (
+                build_tree_swa_shared_indices_triton(plan) if one else build_tree_swa_indices_triton(plan)
+            )
         swa_inputs = self._tree_mla_inputs(
-            plan, workspace, q, *shared["v41_swa"], 1, metadata.swa.block_table, swa, swa_nodes
+            plan, workspace, q, *shared[swa_key], 1, metadata.swa.block_table, swa, swa_nodes,
+            use_shared=one, single_sequence=packed,
         )
         sinks = attn.attn_sink.float()
         long_inputs = neg_sinks = None
@@ -919,28 +936,45 @@ class AscendDSAV41Impl:
             # sources project new Q/weights against layer 20's staged K.
             if self.role.is_index_source:
                 cache, nodes, keys, index_nodes = shared[source]
-                slots, lengths = attn.indexer.select_tree(
-                    hidden,
-                    qr,
-                    cos,
-                    sin,
-                    keys,
-                    index_nodes,
-                    metadata.indexer.cache.block_table,
-                    self.role,
-                    self.topology,
-                    plan,
+                ratio = self.role.compress_ratio
+                max_kv = plan.get("max_kv")
+                short = (
+                    one
+                    and type(max_kv) is int
+                    and max_kv >= 0
+                    and ratio in (1, 2)
+                    and max_kv // ratio <= 512
                 )
+                if short:
+                    key = ("v41_short_shared", ratio)
+                    if key not in shared:
+                        shared[key] = build_tree_cmp_short_shared_indices_triton(plan, ratio)
+                    slots, lengths = shared[key]
+                else:
+                    slots, lengths = attn.indexer.select_tree(
+                        hidden,
+                        qr,
+                        cos,
+                        sin,
+                        keys,
+                        index_nodes,
+                        metadata.indexer.cache.block_table,
+                        self.role,
+                        self.topology,
+                        plan,
+                    )
                 shared["v41_long"] = self._tree_mla_inputs(
                     plan,
                     workspace,
                     q,
                     slots,
                     lengths,
-                    self.role.compress_ratio,
+                    ratio,
                     metadata.attention.block_table,
                     cache,
                     nodes,
+                    use_shared=short,
+                    single_sequence=packed and short,
                 )
             long_inputs = shared["v41_long"]
             if "v41_neg_sinks" not in shared:
@@ -949,8 +983,32 @@ class AscendDSAV41Impl:
                     self._tree_neg_sinks = torch.full_like(sinks, -1e9)
                 shared["v41_neg_sinks"] = self._tree_neg_sinks
             neg_sinks = shared["v41_neg_sinks"]
-        result = tree_sparse_flash_mla(q, attn.softmax_scale, sinks, swa_inputs, long_inputs, neg_sinks)
-        self._apply_rotary(attn, result, cos, sin, inverse=True)
+        fuse_merge_rope = (
+            long_inputs is not None
+            and os.getenv("VLLM_TREE_P1_MERGE_ROPE", "1") != "0"
+            and attn.nope_head_dim == 448
+            and attn.head_dim == 512
+        )
+        if fuse_merge_rope:
+            mla = torch.ops._C_ascend.npu_sparse_flash_mla
+            first, lse1 = mla(q, sinks=sinks, softmax_scale=attn.softmax_scale, **swa_inputs)
+            assert neg_sinks is not None
+            second, lse2 = mla(q, sinks=neg_sinks, softmax_scale=attn.softmax_scale, **long_inputs)
+            result = lse_merge_and_inv_rope_triton(
+                first,
+                lse1,
+                second,
+                lse2,
+                long_inputs["ori_topk_length"],
+                cos,
+                sin,
+                torch.empty_like(first, memory_format=torch.contiguous_format),
+                nope_dim=attn.nope_head_dim,
+                round_before_rope=os.getenv("VLLM_TREE_P1_ROUND_FIRST", "1") == "1",
+            )
+        else:
+            result = tree_sparse_flash_mla(q, attn.softmax_scale, sinks, swa_inputs, long_inputs, neg_sinks)
+            self._apply_rotary(attn, result, cos, sin, inverse=True)
         if not plan["hidden_slice_ok"]:
             scattered = result.new_zeros((hidden_states.shape[0], result.shape[1], result.shape[2]))
             scattered.index_copy_(0, plan["hidden_ids"], result)
