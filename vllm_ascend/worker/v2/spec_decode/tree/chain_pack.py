@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from math import prod
+from types import SimpleNamespace
 
 import torch
 
@@ -126,6 +127,19 @@ def _key(tensor):
     return (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
 
+def _commit_key(tensor, ratio):
+    # Offset and strides are in elements of the keyed dtype. data_ptr() on
+    # the view already includes the byte offset when building page descriptors.
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        ratio,
+    )
+
+
 def set_tree_chain_layout(
     parents,
     num_nodes,
@@ -236,7 +250,8 @@ def _build_plan(num_tokens: int, device) -> dict | None:
     )
     lens = (depths + 1).to(torch.int32)
     # FULL tree graphs read the current device prefixes on every replay.
-    start = layout.get("graph_prefixes", start).index_select(0, req_ids)
+    prefix_lens = layout.get("graph_prefixes", start)
+    start = prefix_lens.index_select(0, req_ids)
     _PLAN = {
         "n": n,
         "n_req": n_req,
@@ -244,6 +259,8 @@ def _build_plan(num_tokens: int, device) -> dict | None:
         "req_cu": qsl,
         "prefixes": prefix_of,
         "req_ids": req_ids,
+        "prefix_lens": prefix_lens,
+        "query_start_loc": host_qsl,
         "depths": depths,
         "ancestors": ancestor_ids,
         "hidden_ids": hidden_ids,
@@ -259,6 +276,7 @@ def _build_plan(num_tokens: int, device) -> dict | None:
         "query_metadata": {},
         "node_kv": {},
         "node_records": [],
+        "c2_rings": {},
         "committed": False,
     }
     layout["plan"] = _PLAN
@@ -348,6 +366,111 @@ def finish_tree_layer() -> None:
     _PLAN["cache_views"].clear()
 
 
+def _registration_plan():
+    if _PLAN is None or _PLAN["committed"] or "prepared" in _PLAN:
+        raise RuntimeError("Cache registration requires an open tree verification plan")
+    return _PLAN
+
+
+def register_tree_cache_commit(cache, node_rows, block_table, ratio, *, cache_group_key):
+    """Register one V4.1 SWA, long KV, index K or scale plane, in flat node order.
+
+    cache_group_key names the scheduler's host table. Aliased SWA layers can
+    share a physical view but own disjoint page sets in different groups.
+    """
+    from vllm_ascend.worker.v2.spec_decode.tree.node_pool import record_nodes
+
+    plan = _registration_plan()
+    if ratio not in (0, 1, 2) or cache.ndim < 3 or min(cache.shape) <= 0:
+        raise ValueError("Expected a V4.1 cache plane and ratio 0, 1 or 2")
+    if (
+        node_rows.dtype != cache.dtype
+        or node_rows.device != cache.device
+        or node_rows.shape[0] != plan["n"]
+        or prod(node_rows.shape[1:]) != prod(cache.shape[2:])
+        or not node_rows.is_contiguous()
+        or not cache[0, 0].is_contiguous()
+        or cache.stride(1) < prod(cache.shape[2:])
+        or cache.stride(0) < (cache.shape[1] - 1) * cache.stride(1) + prod(cache.shape[2:])
+    ):
+        raise ValueError("Expected one dense, dtype-matched source row per tree node")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[1] == 0
+        or block_table.shape[0] < plan["n_req"]
+        or block_table.dtype != torch.int32
+        or block_table.device != cache.device
+        or not block_table.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous INT32 device block table")
+    key = _commit_key(cache, ratio)
+    groups = plan.setdefault("cache_groups", {}).setdefault(key, set())
+    host_rows, _ = _LAYOUT["host_tables"][cache_group_key]
+    if id(host_rows) in groups:
+        return
+    # node_pool and GraphNodeCommit both use the ratio as a divisor.
+    # SWA stores every token just like C1, but retains a distinct identity.
+    metadata = SimpleNamespace(cache_group_key=cache_group_key, block_table=block_table)
+    record_nodes(plan, cache, node_rows, metadata, ratio or 1)
+    if ratio == 0 and "graph_prefixes" not in _LAYOUT:
+        records = plan["node_records"]
+        records[-1] = (*records[-1][:-1], 0)
+    groups.add(id(host_rows))
+
+
+def _unique_node_records(records):
+    """Keep one freeze job per backing view, ratio and physical page."""
+    seen = {}
+    for cache, nodes, table, pages, ratio in records:
+        used = seen.setdefault(_commit_key(cache, ratio), set())
+        fresh = tuple(page for page in dict.fromkeys(pages) if page not in used)
+        if fresh:
+            used.update(fresh)
+            yield cache, nodes, table, fresh, ratio
+
+
+def register_c2_ring_commit(compressor, ring_block_ids):
+    """Retain this source's private projection buffer until winner commitment.
+
+    Pass the same per-request device block IDs used by pool_projected_tree.
+    The runner owns the live graph inputs. Eager metadata may be recycled.
+    """
+    plan = _registration_plan()
+    ring = compressor.state_cache.kv_cache[0]
+    if (
+        compressor.ratio != 2
+        or ring.dtype != torch.float32
+        or ring_block_ids.shape != (plan["n_req"],)
+        or ring_block_ids.dtype not in (torch.int32, torch.int64)
+        or ring_block_ids.device != ring.device
+        or not ring_block_ids.is_contiguous()
+    ):
+        raise ValueError("Expected a C2 ring and contiguous per-request block IDs")
+    key = _commit_key(ring, 2)
+    if key not in plan["c2_rings"]:
+        blocks = ring_block_ids if "graph_prefixes" in _LAYOUT else ring_block_ids.clone()
+        plan["c2_rings"][key] = (compressor.commit_ring_tree, blocks)
+
+
+def prepare_c2_ring_commits(plan, path_node_ids, active):
+    """Freeze the sampler's root-exclusive path once for all source layers."""
+    rings = plan.get("c2_rings")
+    if not rings:
+        return ()
+    root = path_node_ids.new_zeros((plan["n_req"], 1))
+    path = torch.cat((root, path_node_ids), dim=1)
+    lengths = (path >= 0).sum(1, dtype=torch.int32) * active.to(torch.int32)
+    return tuple(
+        (commit, path, lengths, plan["prefix_lens"], blocks, plan["query_start_loc"])
+        for commit, blocks in rings.values()
+    )
+
+
+def commit_c2_rings(prepared):
+    for commit, path, lengths, prefixes, blocks, qsl in prepared:
+        commit(path, lengths, prefixes, blocks, qsl)
+
+
 def prepare_winner(acceptance: TreeAcceptance):
     """Freeze accepted node pages before original-KV compaction changes history."""
     from vllm_ascend.worker.v2.spec_decode.tree.node_pool import prepare_nodes
@@ -355,7 +478,7 @@ def prepare_winner(acceptance: TreeAcceptance):
     if _PLAN is None:
         raise RuntimeError("Missing tree verification plan/accepted path")
     plan = _PLAN
-    if plan["committed"] or plan["node_kv"]:
+    if plan["committed"] or plan["node_kv"] or "prepared" in plan:
         raise RuntimeError("Tree state committed twice or a layer was not finalized")
     n_req = plan["n_req"]
     if acceptance.path_node_ids.shape[0] != n_req:
@@ -363,15 +486,30 @@ def prepare_winner(acceptance: TreeAcceptance):
     qsl = _LAYOUT["qsl"][: n_req + 1]
     # The root is endpoint zero when a bonus is sampled without any draft.
     winner = qsl[:-1] + acceptance.endpoint_node
-    return prepare_nodes(plan, winner, acceptance.active)
+    plan["node_records"] = list(_unique_node_records(plan["node_records"]))
+    pages = prepare_nodes(plan, winner, acceptance.active)
+    rings = prepare_c2_ring_commits(plan, acceptance.path_node_ids, acceptance.active)
+    plan["prepared"] = pages
+    plan["prepared_rings"] = rings
+    return pages
 
 
 def commit_winner(prepared):
     """Commit the frozen node pages after original-KV compaction."""
     from vllm_ascend.worker.v2.spec_decode.tree.node_pool import commit_nodes
 
-    if _PLAN is None or _PLAN["committed"] or _PLAN["node_kv"]:
+    if (
+        _PLAN is None
+        or _PLAN["committed"]
+        or _PLAN["node_kv"]
+        or prepared is None
+        or _PLAN.get("prepared") is not prepared
+    ):
         raise RuntimeError("Missing/unfinalized tree plan or duplicate commitment")
     commit_nodes(prepared)
+    commit_c2_rings(_PLAN["prepared_rings"])
     _PLAN["committed"] = True
+    del _PLAN["prepared"]
+    del _PLAN["prepared_rings"]
     _PLAN["node_records"].clear()
+    _PLAN["c2_rings"].clear()

@@ -718,3 +718,248 @@ def compressor_from_projected(kv, scores, state_cache, metadata, out, *, max_que
         NUM_CACHE_BLOCKS=state_cache.shape[0],
     )
     return out
+
+
+@triton.jit(do_not_specialize=["tokens", "requests", "budget", "blocks", "page_stride"])
+def _pool_c2_tree_kernel(
+    KV,
+    Scores,
+    Ring,
+    Parents,
+    Depths,
+    Req,
+    Prefix,
+    Blocks,
+    Qsl,
+    Staged,
+    Out,
+    Emit,
+    tokens,
+    requests,
+    budget,
+    blocks,
+    page_stride,
+    D: tl.constexpr,
+):
+    cols = tl.arange(0, D)
+    for t in range(tl.program_id(0), tokens, tl.num_programs(0)):
+        hi = tl.load(KV + t * D + cols)
+        sc_hi = tl.load(Scores + t * D + cols)
+        tl.store(Staged + t * (2 * D) + cols, hi)
+        tl.store(Staged + t * (2 * D) + D + cols, sc_hi)
+
+        req = tl.load(Req + t)
+        live = (req >= 0) & (req < requests)
+        r = tl.where(live, req, 0)
+        start = tl.load(Qsl + r)
+        end = tl.load(Qsl + r + 1)
+        prefix = tl.load(Prefix + r)
+        block = tl.load(Blocks + r).to(tl.int64)
+        v = t - start
+        live = live & (start >= 0) & (t < end) & (v >= 0) & (v <= budget) & (block > 0) & (block < blocks)
+        # Layout excludes root. Never form a pointer into slot -1, even
+        # for a masked load (Ascend DMA may evaluate the address first).
+        depth = tl.full((), 0, tl.int32)
+        parent = tl.full((), 0, tl.int32)
+        if live & (v > 0):
+            slot = r * budget + v - 1
+            depth = tl.load(Depths + slot).to(tl.int32)
+            parent = tl.load(Parents + slot).to(tl.int32)
+            live = (depth > 0) & (parent >= 0) & (parent < v)
+        emit = live & ((prefix + depth) % 2 == 1)
+        tl.store(Emit + t, emit)
+        pooled = tl.zeros((D,), tl.float32)
+        if emit:
+            if v == 0:
+                hist = Ring + block * page_stride + ((prefix - 1) % 32) * (2 * D)
+                lo = tl.load(hist + cols)
+                sc_lo = tl.load(hist + D + cols)
+            else:
+                # Other programs may not yet have staged this parent.
+                lo = tl.load(KV + (start + parent) * D + cols)
+                sc_lo = tl.load(Scores + (start + parent) * D + cols)
+            m = tl.maximum(sc_lo, sc_hi)
+            a = tl.exp(sc_lo - m)
+            b = tl.exp(sc_hi - m)
+            pooled = (a * lo + b * hi) / (a + b)
+        tl.store(Out + t * D + cols, pooled.to(tl.bfloat16))
+
+
+@triton.jit(do_not_specialize=["tokens", "requests", "width", "blocks", "page_stride"])
+def _commit_c2_tree_kernel(
+    Staged,
+    Ring,
+    Path,
+    Lengths,
+    Prefix,
+    Blocks,
+    Qsl,
+    tokens,
+    requests,
+    width,
+    blocks,
+    page_stride,
+    ROW: tl.constexpr,
+):
+    cols = tl.arange(0, ROW)
+    for job in range(tl.program_id(0), requests * width, tl.num_programs(0)):
+        r = job // width
+        step = job % width
+        length = tl.load(Lengths + r)
+        block = tl.load(Blocks + r).to(tl.int64)
+        # Only the last writer of each slot participates, even for paths >32.
+        valid = (step < length) & (step + 32 >= length) & (block > 0) & (block < blocks)
+        if valid:
+            start = tl.load(Qsl + r)
+            end = tl.load(Qsl + r + 1)
+            node = tl.load(Path + job)
+            src = start + node
+            if (start >= 0) & (node >= 0) & (src < end) & (src < tokens):
+                slot = (tl.load(Prefix + r) + step) % 32
+                row = tl.load(Staged + src * ROW + cols)
+                tl.store(Ring + block * page_stride + slot * ROW + cols, row)
+
+
+def _check_tree_ring(staged, ring, prefix, blocks, qsl, num_cores, *controls):
+    if ring.ndim == 4:
+        ring = ring.squeeze(2)
+    if (
+        ring.ndim != 3
+        or ring.shape[1:] != (32, 1024)
+        or ring.dtype != torch.float32
+        or ring.stride()[1:] != (1024, 1)
+        or ring.stride(0) < 32 * 1024
+        or ring.stride(0) % 8
+    ):
+        raise ValueError("Expected FP32 [blocks, 32, (1,) 1024] ring with aligned pages")
+    if staged.ndim != 2 or staged.shape[1] != 1024 or staged.dtype != torch.float32 or not staged.is_contiguous():
+        raise ValueError("Expected contiguous FP32 [tokens, 1024] node staging")
+    n = prefix.numel()
+    if prefix.shape != (n,) or blocks.shape != (n,) or qsl.shape != (n + 1,) or num_cores <= 0:
+        raise ValueError("Invalid request controls or core count")
+    for t in (prefix, blocks, qsl, *controls):
+        if t.dtype not in (torch.int32, torch.int64) or not t.is_contiguous() or t.device != ring.device:
+            raise ValueError("Tree controls must be contiguous INT32/INT64 tensors on the ring device")
+    if staged.device != ring.device or staged.untyped_storage().data_ptr() == ring.untyped_storage().data_ptr():
+        raise ValueError("Tree staging requires private storage on the ring device")
+    return n
+
+
+def compressor_from_projected_tree(
+    kv,
+    scores,
+    state_cache,
+    parents,
+    depths,
+    req_ids,
+    prefix_lens,
+    ring_block_ids,
+    query_start_loc,
+    staged_proj,
+    pooled_out,
+    emit_mask,
+    *,
+    num_cores,
+):
+    """Stage every node and pool odd positions without modifying committed history.
+
+    Node zero is implicit in parents/depths. Block zero is the scheduler null
+    page. Inputs and outputs are device-resident and allocated before capture.
+    """
+    n = _check_tree_ring(
+        staged_proj,
+        state_cache,
+        prefix_lens,
+        ring_block_ids,
+        query_start_loc,
+        num_cores,
+        parents,
+        depths,
+        req_ids,
+    )
+    tokens = staged_proj.shape[0]
+    if parents.ndim != 2 or parents.shape[0] != n or depths.shape != parents.shape or req_ids.shape != (tokens,):
+        raise ValueError("Expected [requests, budget] tree layout and [tokens] request IDs")
+    if kv.shape != (tokens, 512) or scores.shape != kv.shape or kv.dtype != torch.float32 or scores.dtype != kv.dtype:
+        raise ValueError("Expected matching FP32 [tokens, 512] projections")
+    if (
+        pooled_out.shape != kv.shape
+        or pooled_out.dtype != torch.bfloat16
+        or emit_mask.shape != (tokens,)
+        or emit_mask.dtype != torch.bool
+    ):
+        raise ValueError("Expected token-aligned BF16 output and bool mask")
+    if not all(t.device == kv.device and t.is_contiguous() for t in (kv, scores, pooled_out, emit_mask, staged_proj)):
+        raise ValueError("Tree projections and outputs must be contiguous on the ring device")
+    ring_storage = state_cache.untyped_storage().data_ptr()
+    if tokens and any(t.untyped_storage().data_ptr() == ring_storage for t in (pooled_out, emit_mask)):
+        raise ValueError("Tree outputs must not alias ring storage")
+    if any(t.data_ptr() % 32 for t in (kv, scores, pooled_out, staged_proj, state_cache)):
+        raise ValueError("C2 tree rows require 32-byte alignment")
+    if tokens and not n:
+        raise ValueError("Nonempty tree requires request metadata")
+    if tokens:
+        _pool_c2_tree_kernel[(min(tokens, num_cores),)](
+            kv,
+            scores,
+            state_cache,
+            parents,
+            depths,
+            req_ids,
+            prefix_lens,
+            ring_block_ids,
+            query_start_loc,
+            staged_proj,
+            pooled_out,
+            emit_mask,
+            tokens,
+            n,
+            parents.shape[1],
+            state_cache.shape[0],
+            state_cache.stride(0),
+            D=512,
+        )
+    return pooled_out, emit_mask
+
+
+def commit_c2_ring_tree(
+    staged_proj,
+    state_cache,
+    accepted_node_ids,
+    accepted_lens,
+    prefix_lens,
+    ring_block_ids,
+    query_start_loc,
+    *,
+    num_cores,
+):
+    """Write root-inclusive local node IDs, skipping inactive requests (length zero)."""
+    n = _check_tree_ring(
+        staged_proj,
+        state_cache,
+        prefix_lens,
+        ring_block_ids,
+        query_start_loc,
+        num_cores,
+        accepted_node_ids,
+        accepted_lens,
+    )
+    if accepted_node_ids.ndim != 2 or accepted_node_ids.shape[0] != n or accepted_lens.shape != (n,):
+        raise ValueError("Expected [requests, max_acc] node IDs and [requests] path lengths")
+    width = accepted_node_ids.shape[1]
+    if n and width:
+        _commit_c2_tree_kernel[(min(n * width, num_cores),)](
+            staged_proj,
+            state_cache,
+            accepted_node_ids,
+            accepted_lens,
+            prefix_lens,
+            ring_block_ids,
+            query_start_loc,
+            staged_proj.shape[0],
+            n,
+            width,
+            state_cache.shape[0],
+            state_cache.stride(0),
+            ROW=1024,
+        )

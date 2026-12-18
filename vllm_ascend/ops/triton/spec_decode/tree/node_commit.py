@@ -55,7 +55,8 @@ def freeze_node_pages(
     width = tl.load(d + 6)
     page_id = tl.load(d + 7)
     stage_offset = tl.load(d + 8)
-    ratio = tl.load(d + 9)
+    # SWA (0), C1 and legacy state (1) all transport one row per token.
+    ratio = tl.maximum(tl.load(d + 9), 1)
     node = tl.arange(0, BN)
     req = tl.load(Req + node, node < N, other=0)
     winner = tl.load(Winners + req)
@@ -64,13 +65,16 @@ def freeze_node_pages(
     ancestor = tl.load(Ancestors + winner * MAX_Q + depth)
     selected = (node < N) & (depth <= win_depth) & (ancestor == node) & tl.load(Active + req)
     pos = tl.load(Starts + node, node < N, other=0) + depth
-    # ratio=1 denotes state; compressed KV is emitted at the window boundary.
+    # C2 and legacy C4/C128 emit only at the completion token.
     selected = selected & ((pos + 1) % ratio == 0)
-    position = (pos + 1) // ratio - 1
+    # Before the first emission the quotient is zero. Keep even masked
+    # addresses inside the table, since Ascend may form them before masking.
+    position = tl.maximum((pos + 1) // ratio - 1, 0)
     row_of = position % rows
     col_of = position // rows
-    page = tl.load(table + req * width + col_of, (node < N) & (col_of < width), other=0)
-    on_page = selected & (page == page_id)
+    col = tl.where(col_of < width, col_of, 0)
+    page = tl.load(table + req * width + col, (node < N) & (col_of < width), other=0)
+    on_page = selected & (page > 0) & (page == page_id)
     enabled = tl.sum(on_page.to(tl.int32), 0) > 0
     tl.store(PageActive + job, enabled)
     if enabled:
@@ -86,6 +90,8 @@ def freeze_node_pages(
             else:
                 src = original + r * row_stride
             for begin in range(0, row_bytes, CBLOCK):
+                # The FP16 scale plane has only two bytes per row. Do not
+                # round its physical stride or staging offsets up to a vector.
                 offset = begin + lanes
                 value = tl.load(src + offset, offset < row_bytes, other=0)
                 tl.store(Staging + stage_offset + r * row_bytes + offset, value, offset < row_bytes)
