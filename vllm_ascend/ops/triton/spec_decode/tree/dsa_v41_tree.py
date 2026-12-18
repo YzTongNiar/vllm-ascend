@@ -42,7 +42,8 @@ def _visible_indices(
     # This includes an odd C2 root paired with the committed ring tail.
     column = (pos + 1) * RATIO - 1 - start
     tree = (pos >= prefix) & (pos < end)
-    node = tl.load(Ancestors + row * STRIDE + column, tree, other=0).to(tl.int32)
+    safe_col = tl.where(tree, column, 0)
+    node = tl.load(Ancestors + row * STRIDE + safe_col, tree, other=0).to(tl.int32)
     slot = tl.where(tree, prefix + node, pos)
     tl.store(Indices + row * WIDTH + lane, tl.where(pos < end, slot, -1))
     tl.store(Lengths + row, tl.minimum(end - begin, WIDTH))
@@ -107,13 +108,15 @@ def _gather_rows(
     prefix = tl.load(Start + row) // RATIO
     req = tl.load(Requests + row)
     hist = (slots >= 0) & (slots < prefix)
-    page = tl.load(Table + req * TS0 + slots // BS * TS1, hist, other=0)
+    safe_slots = tl.where(hist, slots, 0)
+    page = tl.load(Table + req * TS0 + (safe_slots // BS) * TS1, hist, other=0)
     cols = tl.arange(0, DIM)
-    base = page.to(tl.int64) * HS0 + slots % BS * HS1
+    base = page.to(tl.int64) * HS0 + (safe_slots % BS).to(tl.int64) * HS1
     old = tl.load(History + base[:, None] + cols[None, :], hist[:, None], other=0)
-    node = slots - prefix
-    new = tl.load(Nodes + node[:, None] * DIM + cols[None, :], node[:, None] >= 0, other=0)
-    value = tl.where(hist[:, None], old, new)
+    is_node = slots >= prefix
+    safe_node = tl.where(is_node, slots - prefix, 0)
+    new = tl.load(Nodes + safe_node[:, None].to(tl.int64) * DIM + cols[None, :], is_node[:, None], other=0)
+    value = tl.where(hist[:, None], old, tl.where(is_node[:, None], new, 0))
     tl.store(Out + offsets[:, None] * DIM + cols[None, :], value)
 
 
