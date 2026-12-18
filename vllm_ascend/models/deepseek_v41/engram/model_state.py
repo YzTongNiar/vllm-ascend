@@ -102,7 +102,20 @@ class EngramModelState(AscendModelState):
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
+        self._tree_active = False
+        self._tree_budget = 0
+        self._tree_parents: torch.Tensor | None = None
+        self._tree_num_nodes: torch.Tensor | None = None
         if depth > 0:
+            tree = (vllm_config.additional_config or {}).get("tree_spec_config") or {}
+            if tree.get("enabled") and tree["topk"] > 1:
+                self._tree_budget = int(tree["budget"])
+                self._tree_parents = torch.full(
+                    (self.max_num_reqs, self._tree_budget), -1, dtype=torch.int32, device=device
+                )
+                self._tree_num_nodes = torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device)
+                language_model = getattr(model, "language_model", model)
+                self._bind_tree_hash(language_model.model.engram_hash)
             model.register_forward_pre_hook(self._prepare_engram_before_forward, with_kwargs=True)
             # Persistent so a captured graph can read it on replay.
             self.lookback_token_ids = torch.full((self.max_num_reqs, depth), -1, dtype=torch.int32, device=device)
@@ -113,6 +126,55 @@ class EngramModelState(AscendModelState):
                     "engram_query_start_loc": torch.zeros(self.max_num_reqs + 1, dtype=torch.int32, device=device),
                     "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
                 }
+
+    def set_tree_parents(self, parents: torch.Tensor | None, num_nodes: torch.Tensor | None = None) -> None:
+        """Stage root-excluded links in query order before eager execution or FULL replay."""
+        if parents is None:
+            if self._tree_active:
+                self._tree_num_nodes.zero_()
+            self._tree_active = False
+            return
+        if self._tree_parents is None or self._tree_num_nodes is None:
+            raise ValueError("Engram tree buffers were not configured")
+        rows, width = parents.shape
+        if rows > self.max_num_reqs or not 0 < width <= self._tree_budget:
+            raise ValueError("Engram tree exceeds the configured request or node capacity")
+        if num_nodes is not None and num_nodes.shape != (rows,):
+            raise ValueError("Engram requires one node count per request")
+        self._tree_parents[:rows, :width].copy_(parents)
+        counts = self._tree_num_nodes
+        if num_nodes is None:
+            counts[:rows].fill_(width)
+        else:
+            counts[:rows].copy_(num_nodes).clamp_(0, width)
+        counts[rows:].zero_()
+        self._tree_active = True
+
+    def _bind_tree_hash(self, state) -> None:
+        """Bind this runner's buffers to its slotless MRV2 hash producer only.
+
+        Both eager and captured producers call the same hash module. Keep the
+        original forward for linear batches and leave V1 slot-cache writes alone.
+        """
+        from vllm_ascend.ops.triton.engram_hash import tree_hash_ids
+
+        if state.use_slot_cache:
+            raise ValueError("MRV2 tree verification requires slotless Engram history")
+        linear = state.forward
+
+        def forward(input_ids, positions, query_start_loc, dead_mask, lookback_token_ids, lookback_dead_mask,
+                    slot_mapping, block_table):
+            if not self._tree_active:
+                return linear(
+                    input_ids, positions, query_start_loc, dead_mask, lookback_token_ids,
+                    lookback_dead_mask, slot_mapping, block_table,
+                )
+            return tree_hash_ids(
+                state, input_ids, positions, query_start_loc, dead_mask, lookback_token_ids,
+                lookback_dead_mask, self._tree_parents, self._tree_num_nodes,
+            )
+
+        state.forward = forward
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
@@ -126,6 +188,8 @@ class EngramModelState(AscendModelState):
         # beside the input preparation instead of exposing them to the runner.
         try:
             self._engram_inputs = None
+            if self._tree_active:
+                self.set_tree_parents(None)
             self.model.retire_engram_lookups(reset_events=failed)
         finally:
             super().finish_execution(failed=failed)
@@ -248,6 +312,21 @@ class EngramModelState(AscendModelState):
         if window is None:
             return model_inputs
         dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or ring_state_update_skipped()
+        if self._tree_parents is not None:
+            if dummy or not input_batch.num_draft_tokens:
+                self.set_tree_parents(None)
+            else:
+                if input_batch.tree_parents is None:
+                    raise ValueError("Missing Engram tree parents for draft verification")
+                self.set_tree_parents(input_batch.tree_parents, input_batch.tree_num_nodes)
+                if input_batch.has_prefill:
+                    # Request state can still contain a previous draft on
+                    # prompt rows. Keep their contiguous linear history.
+                    from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+                    mixed = (chain_pack._LAYOUT or {}).get("mixed_batch")
+                    if mixed is not None:
+                        self._tree_num_nodes.index_fill_(0, mixed.prefill.request_indices, 0)
         batch = input_batch
         token_indices = None
         if self.pcp_context is not None and not dummy:
@@ -308,6 +387,11 @@ class EngramModelState(AscendModelState):
         model_inputs: dict[str, Any] = {}
         window = self.lookback_token_ids
         if window is not None:
+            if self._tree_active and self._engram_graph_inputs is not None:
+                # Lazy TreeTargetGraph capture calls prepare_dummy_inputs
+                # after staging the real batch. Preserve its history and QSL
+                # for the first replay, including the valid token count.
+                return {"lookback_token_ids": window, **self._engram_graph_inputs}
             # The captured graph reads this buffer; replays refill it in place.
             window.fill_(-1)
             model_inputs["lookback_token_ids"] = window

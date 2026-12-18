@@ -166,11 +166,17 @@ class GqaTreeSpecAdapter(TreeSpecAttnAdapter):
         )
 
 
+def _dsa_window(model_config) -> int:
+    # Composite V4.1 configs expose the SWA window on the text model.
+    text = getattr(model_config, "hf_text_config", None) or model_config.hf_config
+    return int(text.sliding_window)
+
+
 class DsaTreeSpecAdapter(TreeSpecAttnAdapter):
     """Paged ori sparse indices: SWA prefix window union ancestor draft slots."""
 
     def configure_builder(self, builder, vllm_config: VllmConfig, device: torch.device) -> None:
-        window = int(vllm_config.model_config.hf_config.sliding_window)
+        window = _dsa_window(vllm_config.model_config)
         query_len = tree_decode_threshold(vllm_config)
         budget = query_len - 1
         index_width = align_up(window + budget, 128)
@@ -210,7 +216,7 @@ class DsaTreeSpecAdapter(TreeSpecAttnAdapter):
             num_tokens = int(builder.num_actual_tokens or 0)
         if num_tokens <= 0:
             return None
-        window = int(builder.model_config.hf_config.sliding_window)
+        window = _dsa_window(builder.model_config)
         arguments = dict(
             block_table=builder.block_table,
             seq_lens=builder.seq_lens,
