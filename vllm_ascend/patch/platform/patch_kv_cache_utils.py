@@ -63,6 +63,9 @@ _orig_get_packed_kv_cache_groups = _kv_cache_planning._get_packed_kv_cache_group
 _orig_get_kv_cache_config_from_groups = _kv_cache_planning.get_kv_cache_config_from_groups
 _orig_max_memory_usage_bytes_from_groups = _kv_cache_planning._max_memory_usage_bytes_from_groups
 _orig_pool_bytes_per_block = _kv_cache_planning._pool_bytes_per_block
+_orig_pool_bytes_per_block_from_builder = getattr(
+    _kv_cache_planning, "_pool_bytes_per_block_from_builder", None
+)
 if UniformTypeKVCacheSpecs.max_num_blocks_per_req is KVCacheSpec.max_num_blocks_per_req:
 
     def _uniform_type_max_num_blocks_per_req(
@@ -765,6 +768,26 @@ KVCacheConfig.has_mamba_layers = property(  # type: ignore[assignment]
 _kv_cache_planning.get_kv_cache_config_from_groups = _ascend_get_kv_cache_config_from_groups
 _kv_cache_planning._max_memory_usage_bytes_from_groups = _ascend_max_memory_usage_bytes_from_groups
 _kv_cache_planning._pool_bytes_per_block = _ascend_pool_bytes_per_block
+if _orig_pool_bytes_per_block_from_builder is not None:
+
+    def _ascend_pool_bytes_per_block_from_builder(
+        builder: Any,
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroupSpec],
+    ) -> int:
+        if not kv_cache_groups:
+            return 0
+        if tq_cache.uses_turboquant_groups(kv_cache_groups):
+            return tq_cache.pool_bytes_per_block(kv_cache_groups)
+        if is_deepseek_v41_cache(kv_cache_groups):
+            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
+        if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
+            return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
+        if _is_deepseek_v4_groups(kv_cache_groups):
+            return _ascend_pool_bytes_per_block(vllm_config, kv_cache_groups)
+        return _orig_pool_bytes_per_block_from_builder(builder, vllm_config, kv_cache_groups)
+
+    _kv_cache_planning._pool_bytes_per_block_from_builder = _ascend_pool_bytes_per_block_from_builder
 
 # Also patch the reference used by engine/core.py which imports the function directly.
 import vllm.v1.engine.core  # noqa: E402
