@@ -53,6 +53,7 @@ from vllm_ascend.worker.device_metadata import (
     DeviceMetadataTask,
     wait_for_device_metadata,
 )
+from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import chain_layout_active
 
 V41_METADATA_BUFFER_SIZE = 1024
 
@@ -744,6 +745,201 @@ class AscendDSAV41Impl:
         return output
 
     @staticmethod
+    def _stage_tree_plane(plan, workspace, name, metadata, cache, values, ratio):
+        """Bind dense private rows to the existing freeze/commit descriptor ABI."""
+        from types import SimpleNamespace
+
+        from vllm_ascend.worker.v2.spec_decode.tree.node_pool import record_nodes
+
+        # Shared views can have the same storage but different byte offsets.
+        # The commit kernel uses a positive row divisor (1 for uncompressed SWA).
+        key = (
+            cache.untyped_storage().data_ptr(),
+            cache.storage_offset() * cache.element_size(),
+            cache.shape,
+            cache.stride(),
+            cache.dtype,
+            ratio,
+        )
+        planes = plan.setdefault("v41_planes", {})
+        if key not in planes:
+            shape = (plan["n"], *cache.shape[2:])
+            rows = workspace.buffers.acquire("v41_nodes", shape, cache.dtype, cache.device)
+            rows.copy_(values.view(shape))
+            binding = SimpleNamespace(cache_group_key=name, block_table=metadata.block_table.contiguous())
+            record_nodes(plan, cache, rows, binding, max(1, ratio))
+            planes[key] = rows
+        return planes[key]
+
+    def _tree_long_source(self, attn, hidden, cos, sin, metadata, plan, workspace):
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+        ratio = self.role.compress_ratio
+        compressor = attn.compressor
+        cache = attn.long_kv_cache.kv_cache[0]
+        keys = attn.indexer.k_cache.kv_cache[0]
+        if ratio == 2:
+            # C4 owns the read-only ring gather, normalization and deferred
+            # projected-state record. Never call the linear ring writer here.
+            x = hidden.float()
+            with chain_pack.chain_kv_scope([cache, *keys]):
+                latent = compressor.pool_projected_tree(
+                    compressor.wkv(x), compressor.wgate(x), metadata.compressor.state, plan=plan
+                )
+            # C2 uses the first position in the pair. Linear slot metadata
+            # cannot describe siblings at the same absolute position.
+            pos = (plan["start"] + plan["depths"] - 1).clamp_min(0)
+            full_cos, full_sin = get_full_cos_and_sin_dsa_for_layer(attn.rotary_emb.layername)
+            cos, sin = full_cos.index_select(0, pos), full_sin.index_select(0, pos)
+        else:
+            latent = compressor(hidden)
+
+        projected = attn.indexer.project_tree_keys(latent, cos, sin)
+        index_nodes = tuple(
+            self._stage_tree_plane(plan, workspace, self.index_k_source_prefix, metadata.indexer.cache, k, v, ratio)
+            for k, v in zip(keys, projected)
+        )
+        latent = latent.view(-1, 1, attn.head_dim)
+        self._apply_rotary(attn, latent, cos, sin)
+        long_nodes = self._stage_tree_plane(
+            plan, workspace, self.long_kv_source_prefix, metadata.attention, cache, latent, ratio
+        )
+        return cache, long_nodes, keys, index_nodes
+
+    @staticmethod
+    def _tree_mla_inputs(plan, workspace, q, slots, lengths, ratio, table, history, nodes):
+        """Rebase each selected list into its own 128-row PA pages.
+
+        The same scratch is reused in stream order across layers. The long
+        pages need refreshing only at the next index source.
+        """
+        from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import gather_tree_rows
+
+        n, heads, dim = q.shape
+        width = slots.shape[-1]
+        blocks = width // 128
+        key = ("v41_pages", width)
+        shared = plan["query_metadata"]
+        if key not in shared:
+            pages = workspace.buffers.acquire("v41_mla", (n * blocks, 128, 1, dim), history.dtype, q.device)
+            page_table = torch.arange(n * blocks, dtype=torch.int32, device=q.device).view(n, blocks)
+            shared[key] = pages, page_table
+        pages, page_table = shared[key]
+        gather_tree_rows(plan, slots, ratio, table, history, nodes, pages)
+        # Every SWA layer shares one visibility list. The page contents
+        # change per layer, but the schedule and page addresses stay fixed.
+        schedule_key = ("v41_mla", heads, dim, width, id(lengths))
+        if schedule_key in shared:
+            return shared[schedule_key]
+        lanes = torch.arange(width, dtype=torch.int32, device=q.device)
+        local = torch.where(lanes < lengths, lanes, -1).unsqueeze(1)
+        common = dict(
+            cu_seqlens_q=plan["query_cu"],
+            seqused_ori_kv=torch.full_like(lengths.view(-1), width),
+            ori_topk_length=lengths,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+        )
+        schedule = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+            heads,
+            1,
+            dim,
+            batch_size=n,
+            max_seqlen_q=1,
+            max_seqlen_ori_kv=width,
+            max_seqlen_cmp_kv=0,
+            ori_topk=width,
+            cmp_topk=0,
+            has_ori_kv=True,
+            has_cmp_kv=False,
+            **common,
+        )
+        shared[schedule_key] = dict(
+            ori_kv=pages,
+            ori_block_table=page_table,
+            ori_sparse_indices=local,
+            metadata=schedule,
+            topk_value_mode=1,
+            return_softmax_lse=True,
+            **common,
+        )
+        return shared[schedule_key]
+
+    def _forward_tree(self, attn, hidden_states, metadata, output):
+        from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import (
+            build_tree_swa_indices_triton,
+            tree_sparse_flash_mla,
+        )
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+        from vllm_ascend.worker.v2.spec_decode.tree.node_pool import node_workspace
+
+        if getattr(attn, "packed_cache_ops", None) is not None or getattr(attn, "enable_dsa_cp", False):
+            raise NotImplementedError("V4.1 tree verification requires A3 BF16 caches and local queries")
+        plan = chain_pack._build_plan(hidden_states.shape[0], hidden_states.device)
+        workspace = node_workspace(self, plan)
+        shared = plan["query_metadata"]
+        hidden = hidden_states[: plan["n"]]
+        if not plan["hidden_slice_ok"]:
+            hidden = hidden.index_select(0, plan["hidden_ids"])
+        cos, sin = metadata.rope(attn.rotary_emb.layername, plan["n"])
+        q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
+        swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+        swa_nodes = self._stage_tree_plane(plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0)
+        if "v41_swa" not in shared:
+            shared["v41_swa"] = build_tree_swa_indices_triton(plan)
+        swa_inputs = self._tree_mla_inputs(
+            plan, workspace, q, *shared["v41_swa"], 1, metadata.swa.block_table, swa, swa_nodes
+        )
+        sinks = attn.attn_sink.float()
+        long_inputs = neg_sinks = None
+        if self.role.has_long_context:
+            source = ("v41_source", self.long_kv_source_prefix)
+            if self.role.is_kv_source:
+                shared[source] = self._tree_long_source(attn, hidden, cos, sin, metadata, plan, workspace)
+            # The model only owns physical K on KV sources. Later C1 index
+            # sources project new Q/weights against layer 20's staged K.
+            if self.role.is_index_source:
+                cache, nodes, keys, index_nodes = shared[source]
+                slots, lengths = attn.indexer.select_tree(
+                    hidden,
+                    qr,
+                    cos,
+                    sin,
+                    keys,
+                    index_nodes,
+                    metadata.indexer.cache.block_table,
+                    self.role,
+                    self.topology,
+                    plan,
+                )
+                shared["v41_long"] = self._tree_mla_inputs(
+                    plan,
+                    workspace,
+                    q,
+                    slots,
+                    lengths,
+                    self.role.compress_ratio,
+                    metadata.attention.block_table,
+                    cache,
+                    nodes,
+                )
+            long_inputs = shared["v41_long"]
+            if "v41_neg_sinks" not in shared:
+                # Warmup and graph capture use the same persistent sink.
+                if not hasattr(self, "_tree_neg_sinks"):
+                    self._tree_neg_sinks = torch.full_like(sinks, -1e9)
+                shared["v41_neg_sinks"] = self._tree_neg_sinks
+            neg_sinks = shared["v41_neg_sinks"]
+        result = tree_sparse_flash_mla(q, attn.softmax_scale, sinks, swa_inputs, long_inputs, neg_sinks)
+        self._apply_rotary(attn, result, cos, sin, inverse=True)
+        return self._project_output(attn, result, hidden_states, metadata, projected=output)
+
+    @staticmethod
     def update_graph_params(*args, **kwargs):
         """V4.1 owns stable metadata buffers; no backend pointer patch is needed."""
         return None
@@ -774,6 +970,8 @@ class AscendDSAV41Impl:
                 projector._forward_o_proj(o_proj_input, output)
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
+        if chain_layout_active():
+            return self._forward_tree(attn, hidden_states, metadata, output)
         q, qr, prepared_indexer = self._prepare_inputs_and_caches(
             attn, hidden_states, metadata, forward_context.attn_metadata
         )
