@@ -178,6 +178,91 @@ class DeepseekV41Indexer(nn.Module):
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
 
+    def project_tree_keys(self, latent, cos, sin):
+        """Return dense private K/scale rows before long KV RoPE mutates latent."""
+        key = self.k_norm(self.wk(latent)).view(-1, 1, self.width)
+        DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
+        quantized, scale = torch_npu.npu_dynamic_quant(key.squeeze(1), dst_type=torch.int8)
+        return quantized, scale.reshape(-1, 1).half()
+
+    def select_tree(self, hidden, qr, cos, sin, history, nodes, table, role, topology, plan):
+        """Index only committed K via QLI, then compete against visible node K."""
+        from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import (
+            build_tree_cmp_short_indices_triton,
+            merge_tree_indexer_topk,
+        )
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+        ratio = self.compress_ratio
+        if self.index_topk != 512 or ratio not in (1, 2):
+            raise ValueError("V4.1 tree verification requires C1/C2 and Top-512")
+        # FULL gears use a capacity bound including the root and maximum depth.
+        # Never specialize the graph on capture-time device values.
+        if plan["max_kv"] // ratio <= self.index_topk:
+            key = ("v41_short", ratio)
+            if key not in plan["query_metadata"]:
+                plan["query_metadata"][key] = build_tree_cmp_short_indices_triton(plan, ratio)
+            return plan["query_metadata"][key]
+
+        query = self.project_query(qr)
+        self.apply_query_rope(query, cos, sin)
+        weights = self.project_weights(hidden).half()
+        query, scale = self.quantize_query(query)
+        layout = chain_pack._LAYOUT
+        cache = plan["query_metadata"]
+        schedule = ("v41_qli", ratio)
+        if schedule not in cache:
+            cu = layout["qsl"][: plan["n_req"] + 1].int().contiguous()
+            lengths = plan["start"].index_select(0, cu[:-1].long()) // ratio
+            boundaries = plan["req_cu"]
+            max_query = max(b - a for a, b in zip(boundaries, boundaries[1:]))
+            common = dict(
+                cu_seqlens_q=cu,
+                seqused_k=lengths,
+                max_seqlen_q=max_query,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=0,
+                cmp_ratio=ratio,
+            )
+            # V2 scheduling does not accept V3 candidate arguments.
+            metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                self.n_heads,
+                1,
+                self.width,
+                self.index_topk,
+                2,
+                batch_size=plan["n_req"],
+                max_seqlen_k=plan["max_kv"] // ratio,
+                **common,
+            )
+            cache[schedule] = common, metadata
+        common, metadata = cache[schedule]
+        # Candidate block IDs are prefix-only, independent of the joint TopK.
+        # For A3 builds without mode 2 + NoMask, the runner can explicitly
+        # request unfiltered mode 3 before capture (never revert to causal).
+        consume = role.uses_candidate_filter and layout.get("v41_candidate_mode2", True)
+        candidate_key = ("v41_candidates", topology.candidate_source_layer_id)
+        selected, _, blocks = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
+            query,
+            history[0],
+            weights,
+            scale,
+            history[1].squeeze(-1),
+            self.index_topk,
+            2,
+            block_table=table[: plan["n_req"]],
+            metadata=metadata,
+            candidate_topk_index=cache[candidate_key] if consume else None,
+            candidate_mode=1 if role.is_candidate_source else 2 if consume else 3,
+            candidate_topk_blocks=topology.candidate_topk_blocks,
+            candidate_block_size=topology.candidate_block_size,
+            **common,
+        )
+        if role.is_candidate_source:
+            cache[candidate_key] = blocks
+        return merge_tree_indexer_topk(plan, ratio, selected, query, scale, weights, history, nodes, table)
+
     def select_projected(
         self,
         query,
