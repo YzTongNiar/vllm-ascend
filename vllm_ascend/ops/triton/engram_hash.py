@@ -81,6 +81,10 @@ def _hash_ids_kernel(
     lookback_col_stride,
     lookback_mask_row_stride,
     lookback_mask_col_stride,
+    tree_parents=None,
+    tree_parents_stride=0,
+    tree_num_nodes=None,
+    IS_TREE: tl.constexpr = False,
 ):
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
@@ -91,14 +95,36 @@ def _hash_ids_kernel(
     chunk_idx = tl.load(query_start_loc + req * query_stride)
     chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
     chunk_start = tl.load(positions + chunk_idx * position_stride)
-    position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
+    if IS_TREE:
+        # Nonnegative cursors address chunk rows, -1 is committed P-1.
+        # A zero count denotes a linear request in a mixed batch.
+        cur_node = token - chunk_idx
+        count = tl.load(tree_num_nodes + req, valid, other=0)
+        tree_row = (count > 0) & (cur_node <= count) & (cur_node <= tree_parents_stride)
+    else:
+        position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
     head = tl.arange(0, BLOCK_H)
     blocked = tl.full((BLOCK_T,), False, tl.int1)
     rolling = tl.full((BLOCK_T,), 0, tl.int64)
     for shift in tl.static_range(MAX_NGRAM):
-        lookback = position - shift
-        in_batch = lookback >= chunk_start
-        batch_idx = tl.maximum(token - shift, 0)
+        if IS_TREE:
+            if shift > 0:
+                walk = tree_row & (cur_node > 0)
+                slot = tl.where(walk, cur_node - 1, 0)
+                parent = tl.load(tree_parents + req * tree_parents_stride + slot, walk, other=0)
+                # A topological parent must precede its child. Never let a
+                # stale padded link address another request or its history.
+                bad = walk & ((parent < 0) | (parent >= cur_node))
+                blocked |= bad
+                cur_node = tl.where(walk, tl.where(bad, 0, parent), cur_node - 1)
+            in_batch = cur_node >= 0
+            batch_idx = chunk_idx + tl.maximum(cur_node, 0)
+            # Only negative cursors use absolute positions (history/cache).
+            lookback = chunk_start + tl.minimum(cur_node, 0)
+        else:
+            lookback = position - shift
+            in_batch = lookback >= chunk_start
+            batch_idx = tl.maximum(token - shift, 0)
         batch_token = tl.load(input_ids + batch_idx * input_stride, valid & in_batch, other=0)
         batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
         batch_dead = tl.load(dead_mask + batch_idx * mask_stride, valid & in_batch, other=False)
@@ -152,3 +178,51 @@ def _hash_ids_kernel(
                 None, :
             ]
             tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
+
+
+def tree_hash_ids(state, input_ids, positions, query_start_loc, dead_mask, history, history_dead, parents, counts):
+    """MRV2 tree launch. Preserve the separate request search on BiShengIR."""
+    import torch
+    from vllm.models.deepseek_v41.common.engram import DEAD_ID
+
+    tokens = input_ids.shape[0]
+    layers, ngram = state.multipliers.shape
+    heads = state.primes.shape[-1]
+    output = input_ids.new_empty((tokens, layers, (ngram - 1) * heads), dtype=torch.int32)
+    if tokens == 0:
+        return output
+    req_ids = input_ids.new_empty(tokens, dtype=torch.int32)
+    blocks = triton.cdiv(tokens, 32)
+    _engram_req_index_kernel[(blocks,)](
+        query_start_loc, req_ids, tokens, query_start_loc.numel() - 1, query_start_loc.stride(0), BLOCK_T=32
+    )
+    _hash_ids_kernel[(blocks, layers)](
+        input_ids, state.token_map, dead_mask, positions, None, query_start_loc, req_ids,
+        state.multipliers, state.primes, state.offsets, None, history, history_dead, output,
+        tokens, 0, state.pad_id,
+        input_stride=input_ids.stride(0),
+        mask_stride=dead_mask.stride(0),
+        position_stride=positions.stride(0),
+        table_stride=0,
+        table_col_stride=0,
+        query_stride=query_start_loc.stride(0),
+        num_table_rows=0,
+        max_blocks=0,
+        cache_block_size=state.block_size,
+        MAX_NGRAM=ngram,
+        num_heads=heads,
+        BLOCK_T=32,
+        BLOCK_H=triton.next_power_of_2(heads),
+        dead_id=DEAD_ID,
+        lookback_depth=history.shape[1],
+        lookback_row_stride=history.stride(0),
+        lookback_col_stride=history.stride(1),
+        lookback_mask_row_stride=history_dead.stride(0),
+        lookback_mask_col_stride=history_dead.stride(1),
+        tree_parents=parents,
+        tree_parents_stride=parents.stride(0),
+        tree_num_nodes=counts,
+        IS_TREE=True,
+        num_warps=4,
+    )
+    return output

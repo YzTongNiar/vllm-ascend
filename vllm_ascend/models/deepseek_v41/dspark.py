@@ -308,13 +308,22 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         context_positions: torch.Tensor,
         context_slot_mapping: list[torch.Tensor | None] | None = None,
     ) -> None:
-        if context_states.numel() == 0 or context_slot_mapping is None:
+        if context_states.numel() == 0 or context_positions.numel() == 0:
+            return
+        # Tree draft mappings are indexed by KV group, which can be shared
+        # across layers and need not follow the MTP layer order.
+        slots_by_name = getattr(self, "_draft_kv_slots_by_name", None)
+        if slots_by_name is None and context_slot_mapping is None:
             return
         for layer_idx, layer in enumerate(self.layers.values()):
-            layer_context_slot_mapping = None if context_slot_mapping is None else context_slot_mapping[layer_idx]
-            if context_positions.numel() == 0:
-                return
             attn = layer.self_attn
+            if slots_by_name is not None:
+                layer_context_slot_mapping = slots_by_name[attn.dsa_attn.swa_cache_layer.prefix]
+            else:
+                assert context_slot_mapping is not None
+                layer_context_slot_mapping = context_slot_mapping[layer_idx]
+            if layer_context_slot_mapping is None:
+                continue
             shared_kv = self._project_shared_kv(context_states, context_positions, attn)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 

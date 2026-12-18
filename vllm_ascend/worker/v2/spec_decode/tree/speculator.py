@@ -90,15 +90,28 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         # DFlashSpeculator.__init__ rejects dflash_config.sample_from_anchor.
         # Clear that so super() can run. DSpark and Domino+shift_label then
         # set the instance flags (N queries, sample the bonus as slot 0).
-        draft_hf = vllm_config.speculative_config.draft_model_config.hf_config
+        draft_config = vllm_config.speculative_config.draft_model_config
+        draft_hf = draft_config.hf_config
         dflash_cfg = getattr(draft_hf, "dflash_config", None)
         if isinstance(dflash_cfg, dict) and dflash_cfg.get("sample_from_anchor"):
             draft_hf.dflash_config = {**dflash_cfg, "sample_from_anchor": False}
         elif dflash_cfg is not None and getattr(dflash_cfg, "sample_from_anchor", False):
             dflash_cfg.sample_from_anchor = False
         super().__init__(vllm_config, device)
+        self._dspark_aux_layers: tuple[int, ...] = ()
+        dspark_hf = draft_hf
         if self.speculative_config.use_dspark():
-            self.sample_from_anchor = getattr(draft_hf, "sample_from_anchor", True)
+            from vllm_ascend.utils import is_deepseek_v41
+
+            # V4.1 keeps model dimensions on the text config. The checkpoint
+            # block size is independent of the requested draft depth.
+            arches = getattr(draft_config, "architectures", None) or ()
+            if is_deepseek_v41(draft_hf) or "DeepseekV41DSparkModel" in arches:
+                dspark_hf = getattr(draft_config, "hf_text_config", None) or draft_hf
+                self._dspark_aux_layers = tuple(dspark_hf.dspark_target_layer_ids)
+            self.sample_from_anchor = getattr(
+                draft_hf, "sample_from_anchor", getattr(dspark_hf, "sample_from_anchor", True)
+            )
             if self.sample_from_anchor:
                 self.num_query_per_req = self.num_speculative_steps
             else:
@@ -152,7 +165,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         # HC-widened (hc_mult * H) buffer DFlash/MTP allocate via
         # get_hidden_size(). DSV4 hc_mult=4: dest [T, 4H] vs src [T, H].
         if self.draft_backend == "dspark":
-            draft_hidden = int(getattr(draft_hf, "hidden_size", 0) or 0)
+            draft_hidden = int(getattr(dspark_hf, "hidden_size", 0) or 0)
             if draft_hidden <= 0:
                 draft_hidden = int(self.draft_model_config.get_hidden_size())
             self.hidden_size = draft_hidden
@@ -273,6 +286,9 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
             from vllm_ascend.utils import get_rotation_matrix, get_rotation_path
 
             model = load_dspark_model(target_model, self.vllm_config)
+            if self._dspark_aux_layers:
+                # The target checks layer_idx + 1 at auxiliary capture sites.
+                target_model.set_aux_hidden_state_layers(tuple(i + 1 for i in self._dspark_aux_layers))
             rotation_path = get_rotation_path(self.vllm_config)
             if rotation_path is not None and hasattr(model.model, "fc"):
                 rotation_weight = get_rotation_matrix(rotation_path)
@@ -373,7 +389,8 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
     def _install_dspark_all_group_context_kv(self, kv_cache_config: Any) -> None:
         """Give each DSpark SWA cache the slot row for its own kv-cache group."""
         inner = getattr(self.model, "model", self.model)
-        if not hasattr(inner, "_store_paged_kv") or not hasattr(inner, "layers"):
+        # V4.1 uses the standard SWA writer, including on packed-cache devices.
+        if not hasattr(inner, "_store_standard_swa_kv") or not hasattr(inner, "layers"):
             return
         self._bind_dspark_swa_group_idx(kv_cache_config)
         if getattr(self, "_dspark_ctx_kv_wrapped", False):
@@ -532,6 +549,16 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self._draft_graph_used = False
         try:
             acceptance = None if dummy_run else input_batch.tree_acceptance
+            if self._dspark_aux_layers and not dummy_run:
+                if (
+                    not aux_hidden_states
+                    or len(aux_hidden_states) != len(self._dspark_aux_layers)
+                    or any(t.shape[-1] != self.hidden_size for t in aux_hidden_states)
+                ):
+                    raise ValueError(
+                        f"DSpark requires one width-{self.hidden_size} auxiliary tensor per layer "
+                        f"{self._dspark_aux_layers}"
+                    )
             if acceptance is not None and not dummy_run:
                 tensors = [last_hidden_states]
                 if aux_hidden_states:
@@ -548,7 +575,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
             # DSV4's HC inputs need width alignment. Qwen's combine_hidden_states
             # already projects target features to the fixed draft hidden width;
             # resizing its output buffer here would invalidate captured graphs.
-            if self._dsv4_dspark_draft:
+            if self._dsv4_dspark_draft and not self._dspark_aux_layers:
                 copy_w = aux_hidden_states[0].shape[-1] if aux_hidden_states else last_hidden_states.shape[-1]
                 self._align_dspark_copy_buffer(copy_w)
             if self._dsv4_dspark_draft:
