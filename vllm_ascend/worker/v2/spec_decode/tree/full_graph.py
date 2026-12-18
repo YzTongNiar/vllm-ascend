@@ -61,7 +61,7 @@ class GraphMetadata:
         memo = {}
 
         def clone(value, path=(), name=""):
-            if name in ("full_compress_cos", "full_compress_sin", "hadamard"):
+            if name in ("full_compress_cos", "full_compress_sin", "hadamard", "full_cos", "full_sin", "cos_cache", "sin_cache"):
                 return value
             if isinstance(value, torch.Tensor):
                 key = (value.data_ptr(), tuple(value.shape), tuple(value.stride()), value.dtype, value.device)
@@ -92,7 +92,8 @@ class GraphMetadata:
                 value = getattr(value, key) if is_dataclass(value) else value[key]
             if value.shape != destination.shape or value.dtype != destination.dtype:
                 raise RuntimeError(f"Tree FULL metadata shape changed at {path}")
-            destination.copy_(value)
+            if value.data_ptr() != destination.data_ptr():
+                destination.copy_(value)
 
 
 class GraphNodeCommit:
@@ -271,6 +272,7 @@ class TreeTargetGraph:
         for workspace in self.layout["graph_workspaces"].values():
             retained.extend(tensor for buffers in workspace.buffers._buffers.values() for tensor in buffers)
             retained.extend(tensor for views in workspace.views.values() for tensor in views)
+        retained.extend(blocks for _, blocks in self.plan.get("c2_rings", {}).values())
         self.stats.set_workspace_bytes("target", id(self), self.stats.tensor_bytes(retained))
         logger.info("Captured DSV4 tree FULL target tokens=%s capacity=%s", n, capacity)
 
@@ -420,7 +422,8 @@ class TreePostGraph:
         winner = self.target.layout["qsl"][:n].long() + self.endpoint
         self.nodes.freeze(winner, compactor._active[:n])
         compactor._groups = compactor.bind_groups(compactor, n)
-        compactor._compact(n)
+        if compactor._groups:
+            compactor._compact(n)
         self.nodes.commit()
         c2_prepared = cp.prepare_c2_ring_commits(self.target.plan, compactor._path[:n], compactor._active[:n])
         cp.commit_c2_rings(c2_prepared)

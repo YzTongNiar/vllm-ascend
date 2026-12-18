@@ -111,11 +111,11 @@ def _gather_rows(
     safe_slots = tl.where(hist, slots, 0)
     page = tl.load(Table + req * TS0 + (safe_slots // BS) * TS1, hist, other=0)
     cols = tl.arange(0, DIM)
-    base = page.to(tl.int64) * HS0 + (safe_slots % BS).to(tl.int64) * HS1
+    base = page.to(tl.int64) * HS0 + (safe_slots % BS) * HS1
     old = tl.load(History + base[:, None] + cols[None, :], hist[:, None], other=0)
     is_node = slots >= prefix
     safe_node = tl.where(is_node, slots - prefix, 0)
-    new = tl.load(Nodes + safe_node[:, None].to(tl.int64) * DIM + cols[None, :], is_node[:, None], other=0)
+    new = tl.load(Nodes + safe_node[:, None] * DIM + cols[None, :], is_node[:, None], other=0)
     value = tl.where(hist[:, None], old, tl.where(is_node[:, None], new, 0))
     tl.store(Out + offsets[:, None] * DIM + cols[None, :], value)
 

@@ -233,9 +233,13 @@ class EngramModelState(AscendModelState):
             self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
             0,
         ).astype(np.int32)
-        self._replay_start.np[:metadata_num_reqs].fill(0)
-        self._replay_start.np[:num_reqs] = replay_np
-        self._replay_start.copy_to_gpu(metadata_num_reqs)
+        has_replay = bool(replay_np.any())
+        if has_replay or getattr(self, "_replay_start_dirty", True):
+            self._replay_start.np[:metadata_num_reqs].fill(0)
+            if has_replay:
+                self._replay_start.np[:num_reqs] = replay_np
+            self._replay_start.copy_to_gpu(metadata_num_reqs)
+            self._replay_start_dirty = has_replay
         replay_start = self._replay_start.gpu[:metadata_num_reqs]
         pcp_context = None
         if self.pcp_manager is not None and not input_batch.is_dummy:

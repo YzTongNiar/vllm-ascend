@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -175,7 +176,28 @@ class TreeRejectionSampler(RejectionSampler):
         acceptance.active.copy_(~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1]))
         verified_nodes = tree.verified_node_counts(query_cu, cu)
         sampled = self._sampled_buf[:num_reqs]
-        greedy_tree_reject(tree, logits.argmax(dim=-1), cu, verified_nodes, sampled, acceptance)
+        sampling_states = getattr(self.sampler, "sampling_states", None)
+        temperatures = (
+            sampling_states.temperature.np[input_batch.idx_mapping_np]
+            if sampling_states is not None and getattr(input_batch, "idx_mapping_np", None) is not None
+            else None
+        )
+        if temperatures is not None and np.any(temperatures != 0):
+            from vllm_ascend.ops.triton.v2.sample.categorical_sample import categorical_sample
+
+            target_token_ids = categorical_sample(
+                logits,
+                input_batch.expanded_idx_mapping,
+                sampling_states.temperature.gpu,
+                sampling_states.seeds.gpu,
+                input_batch.positions[input_batch.logits_indices],
+                apply_temperature=True,
+                is_drafting=False,
+                use_fp64=getattr(self.sampler, "use_fp64_gumbel", False),
+            )
+        else:
+            target_token_ids = logits.argmax(dim=-1)
+        greedy_tree_reject(tree, target_token_ids, cu, verified_nodes, sampled, acceptance)
         num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
         self.acceptance = acceptance
         self.path_node_ids = acceptance.path_node_ids
