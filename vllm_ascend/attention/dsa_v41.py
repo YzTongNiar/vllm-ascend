@@ -747,12 +747,10 @@ class AscendDSAV41Impl:
     @staticmethod
     def _stage_tree_plane(plan, workspace, name, metadata, cache, values, ratio):
         """Bind dense private rows to the existing freeze/commit descriptor ABI."""
-        from types import SimpleNamespace
-
-        from vllm_ascend.worker.v2.spec_decode.tree.node_pool import record_nodes
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
 
         # Shared views can have the same storage but different byte offsets.
-        # The commit kernel uses a positive row divisor (1 for uncompressed SWA).
+        # Aliased SWA layers can also share storage across distinct host groups.
         key = (
             cache.untyped_storage().data_ptr(),
             cache.storage_offset() * cache.element_size(),
@@ -760,14 +758,20 @@ class AscendDSAV41Impl:
             cache.stride(),
             cache.dtype,
             ratio,
+            name,
         )
         planes = plan.setdefault("v41_planes", {})
         if key not in planes:
             shape = (plan["n"], *cache.shape[2:])
             rows = workspace.buffers.acquire("v41_nodes", shape, cache.dtype, cache.device)
             rows.copy_(values.view(shape))
-            binding = SimpleNamespace(cache_group_key=name, block_table=metadata.block_table.contiguous())
-            record_nodes(plan, cache, rows, binding, max(1, ratio))
+            chain_pack.register_tree_cache_commit(
+                cache,
+                rows,
+                metadata.block_table[: plan["n_req"]].contiguous(),
+                ratio,
+                cache_group_key=name,
+            )
             planes[key] = rows
         return planes[key]
 
@@ -779,16 +783,26 @@ class AscendDSAV41Impl:
         cache = attn.long_kv_cache.kv_cache[0]
         keys = attn.indexer.k_cache.kv_cache[0]
         if ratio == 2:
-            # C4 owns the read-only ring gather, normalization and deferred
+            # C2 owns the read-only ring gather, normalization and deferred
             # projected-state record. Never call the linear ring writer here.
+            layout = chain_pack._LAYOUT
+            n_req = plan["n_req"]
+            ring_block_ids = metadata.compressor.state.block_table[:n_req, 0].contiguous()
             x = hidden.float()
-            with chain_pack.chain_kv_scope([cache, *keys]):
-                latent = compressor.pool_projected_tree(
-                    compressor.wkv(x), compressor.wgate(x), metadata.compressor.state, plan=plan
-                )
+            latent, _ = compressor.pool_projected_tree(
+                compressor.wkv(x),
+                compressor.wgate(x),
+                layout["parents"][:n_req].contiguous(),
+                layout["depths"][:n_req].contiguous(),
+                plan["req_ids"],
+                plan["prefix_lens"],
+                ring_block_ids,
+                plan["query_start_loc"],
+            )
+            chain_pack.register_c2_ring_commit(compressor, ring_block_ids)
             # C2 uses the first position in the pair. Linear slot metadata
             # cannot describe siblings at the same absolute position.
-            pos = (plan["start"] + plan["depths"] - 1).clamp_min(0)
+            pos = (plan["start"] + plan["depths"] - 1).clamp_min(0).long()
             full_cos, full_sin = get_full_cos_and_sin_dsa_for_layer(attn.rotary_emb.layername)
             cos, sin = full_cos.index_select(0, pos), full_sin.index_select(0, pos)
         else:
@@ -937,6 +951,10 @@ class AscendDSAV41Impl:
             neg_sinks = shared["v41_neg_sinks"]
         result = tree_sparse_flash_mla(q, attn.softmax_scale, sinks, swa_inputs, long_inputs, neg_sinks)
         self._apply_rotary(attn, result, cos, sin, inverse=True)
+        if not plan["hidden_slice_ok"]:
+            scattered = result.new_zeros((hidden_states.shape[0], result.shape[1], result.shape[2]))
+            scattered.index_copy_(0, plan["hidden_ids"], result)
+            result = scattered
         return self._project_output(attn, result, hidden_states, metadata, projected=output)
 
     @staticmethod

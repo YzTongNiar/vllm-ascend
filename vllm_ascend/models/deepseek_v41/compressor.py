@@ -96,10 +96,12 @@ class DeepseekV41Compressor(nn.Module):
     ):
         """Return normalized node rows and an emission mask. The ring stays read-only."""
         from vllm_ascend.ops.triton.compressor.compressor_triton import (
+            _cube_core_num,
             compressor_from_projected_tree,
         )
 
         n = kv.shape[0]
+        num_cores = getattr(self, "_ring_num_cores", None) or _cube_core_num()
         pooled, emit = compressor_from_projected_tree(
             kv,
             scores,
@@ -113,7 +115,7 @@ class DeepseekV41Compressor(nn.Module):
             self._tree_staged_proj[:n],
             self._ring_pooled[:n],
             self._tree_emit_mask[:n],
-            num_cores=self._ring_num_cores,
+            num_cores=num_cores,
         )
         return self.norm(pooled), emit
 
@@ -127,9 +129,11 @@ class DeepseekV41Compressor(nn.Module):
     ):
         """Commit a root-inclusive path from this source's most recent verify."""
         from vllm_ascend.ops.triton.compressor.compressor_triton import (
+            _cube_core_num,
             commit_c2_ring_tree,
         )
 
+        num_cores = getattr(self, "_ring_num_cores", None) or _cube_core_num()
         commit_c2_ring_tree(
             self._tree_staged_proj,
             self.state_cache.kv_cache[0],
@@ -138,7 +142,7 @@ class DeepseekV41Compressor(nn.Module):
             prefix_lens,
             ring_block_ids,
             query_start_loc,
-            num_cores=self._ring_num_cores,
+            num_cores=num_cores,
         )
 
     def forward(self, x):

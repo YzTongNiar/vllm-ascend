@@ -117,7 +117,9 @@ def bind_original_kv(compactor, num_reqs):
     """Bind round snapshots and persistent gather scratch to the common compactor."""
     runner = compactor.runner
     layout = _layout()
-    context = layout["_ori_commit_bindings"]
+    context = layout.get("_ori_commit_bindings") if layout is not None else None
+    if not context:
+        return []
     n = num_reqs
     idx = compactor._idx[:n].long()
     # Invert the request mapping with fixed capacity and mask absent slots.

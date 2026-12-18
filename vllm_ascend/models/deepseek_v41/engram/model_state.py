@@ -383,15 +383,23 @@ class EngramModelState(AscendModelState):
         return model_inputs
 
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
-        self._engram_inputs = None
         model_inputs: dict[str, Any] = {}
         window = self.lookback_token_ids
         if window is not None:
-            if self._tree_active and self._engram_graph_inputs is not None:
-                # Lazy TreeTargetGraph capture calls prepare_dummy_inputs
-                # after staging the real batch. Preserve its history and QSL
-                # for the first replay, including the valid token count.
-                return {"lookback_token_ids": window, **self._engram_graph_inputs}
+            if self._tree_active:
+                if self._engram_graph_inputs is not None:
+                    # Lazy TreeTargetGraph capture calls prepare_dummy_inputs
+                    # after staging the real batch. Preserve its history and QSL
+                    # for the first replay, including the valid token count.
+                    return {"lookback_token_ids": window, **self._engram_graph_inputs}
+                # CPU-offloaded Engram: preserve staged real-step inputs and
+                # history for the replay immediately following lazy capture.
+                model_inputs["lookback_token_ids"] = window
+                prime_engram = getattr(self.model, "prime_engram_v2_graph_inputs", None)
+                if prime_engram is not None:
+                    model_inputs.update(prime_engram(num_tokens))
+                return model_inputs
+            self._engram_inputs = None
             # The captured graph reads this buffer; replays refill it in place.
             window.fill_(-1)
             model_inputs["lookback_token_ids"] = window
@@ -403,6 +411,8 @@ class EngramModelState(AscendModelState):
             prime_engram = getattr(self.model, "prime_engram_v2_graph_inputs", None)
             if prime_engram is not None:
                 model_inputs.update(prime_engram(num_tokens))
+        else:
+            self._engram_inputs = None
         return model_inputs
 
     def _prepare_engram_before_forward(self, model, args, kwargs) -> None:

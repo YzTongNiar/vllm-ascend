@@ -103,14 +103,15 @@ class GraphNodeCommit:
 
         self.plan, self.prefixes = plan, prefixes
         records, total, max_rows = [], 0, 1
-        for original, nodes, table, _, ratio in plan["node_records"]:
+        for original, nodes, table, _, ratio in cp._unique_node_records(plan["node_records"]):
+            step_ratio = ratio or 1
             size = original.element_size()
             row_bytes = prod(original.shape[2:]) * size
             if nodes.stride(0) * nodes.element_size() != row_bytes:
                 raise RuntimeError("Tree FULL commitment requires contiguous node rows")
             rows = original.shape[1]
             for req in range(plan["n_req"]):
-                for page_offset in range(triton.cdiv(plan["max_q"] - 1, rows * ratio) + 1):
+                for page_offset in range(triton.cdiv(plan["max_q"] - 1, rows * step_ratio) + 1):
                     records.append(
                         (
                             original.data_ptr(),
@@ -120,7 +121,7 @@ class GraphNodeCommit:
                             nodes.data_ptr(),
                             table.data_ptr(),
                             table.shape[1],
-                            ratio,
+                            step_ratio,
                             original.stride(0) * size,
                             req,
                             page_offset,
@@ -240,18 +241,25 @@ class TreeTargetGraph:
         # group contexts directly so all tree graphs retain the shared stream
         # required by their shared memory pool.
         capture_context = GraphCaptureContext(stream if stream is not None else torch.npu.Stream(device=runner.device))
-        with (
-            communicator_switch(),
-            get_tp_group().graph_capture(capture_context),
-            get_pp_group().graph_capture(capture_context),
-            get_dp_group().graph_capture(capture_context),
-            torch.inference_mode(),
-        ):
-            forward()
-            # Build a fresh Python plan while recording all topology operations.
-            self.graph = torch.npu.NPUGraph()
-            with torch.npu.graph(self.graph, pool=pool, stream=stream):
+        saved_engram_inputs = getattr(runner.model_state, "_engram_inputs", None)
+        if saved_engram_inputs is not None:
+            runner.model_state._engram_inputs = None
+        try:
+            with (
+                communicator_switch(),
+                get_tp_group().graph_capture(capture_context),
+                get_pp_group().graph_capture(capture_context),
+                get_dp_group().graph_capture(capture_context),
+                torch.inference_mode(),
+            ):
                 forward()
+                # Build a fresh Python plan while recording all topology operations.
+                self.graph = torch.npu.NPUGraph()
+                with torch.npu.graph(self.graph, pool=pool, stream=stream):
+                    forward()
+        finally:
+            if saved_engram_inputs is not None:
+                runner.model_state._engram_inputs = saved_engram_inputs
         if self.plan is None or self.plan["node_kv"]:
             raise RuntimeError("Tree FULL target requires finalized shared-node state")
         self.stats.record_capture("target")
@@ -267,11 +275,30 @@ class TreeTargetGraph:
         logger.info("Captured DSV4 tree FULL target tokens=%s capacity=%s", n, capacity)
 
     def replay(self, layout):
+        from vllm.config import set_current_vllm_config
+        from vllm.forward_context import set_forward_context
+
         self.topology.update({key: layout[key] for key in self.topology.value})
         self.metadata.update(
             {"attention": self.runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
         )
         self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+        prepare_engram = getattr(self.runner.model_state, "prepare_engram", None)
+        if prepare_engram is not None and getattr(self.runner.model_state, "_engram_inputs", None) is not None:
+            n = self.desc.num_tokens
+            with (
+                set_current_vllm_config(self.runner.vllm_config),
+                set_forward_context(
+                    self.runner.model_state.attn_metadata,
+                    self.runner.vllm_config,
+                    num_tokens=n,
+                    cudagraph_runtime_mode=self.desc.cg_mode,
+                    num_tokens_across_dp=torch.full([self.runner.dp_size], n),
+                    batch_descriptor=None,
+                    slot_mapping=None,
+                ),
+            ):
+                prepare_engram()
         cp._LAYOUT, cp._PLAN = self.layout, self.plan
         self.plan["committed"] = False
         self.graph.replay()
@@ -395,6 +422,8 @@ class TreePostGraph:
         compactor._groups = compactor.bind_groups(compactor, n)
         compactor._compact(n)
         self.nodes.commit()
+        c2_prepared = cp.prepare_c2_ring_commits(self.target.plan, compactor._path[:n], compactor._active[:n])
+        cp.commit_c2_rings(c2_prepared)
 
     def replay(self, idx_mapping, acceptance):
         n = self.num_reqs
