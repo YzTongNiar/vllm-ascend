@@ -914,6 +914,78 @@ class AscendDSAV41Impl:
         q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
         swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
         swa_nodes = self._stage_tree_plane(plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0)
+        if (
+            os.getenv("VLLM_TREE_1PASS_MLA", "1") != "0"
+            and q.device.type == "npu"
+            and q.dtype == torch.bfloat16
+            and q.shape[-1] == 512
+            and plan["n_req"] == 1
+            and 0 < plan["n"] <= 128
+        ):
+            from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_1pass import (
+                build_1pass_mla_inputs,
+            )
+
+            has_long = self.role.has_long_context
+            max_kv = plan.get("max_kv")
+            bounded = type(max_kv) is int and max_kv >= 0
+            short_long = bounded and max_kv <= 512
+            source_id = ratio = table = cache = nodes = slots = lengths = None
+            if has_long:
+                source = ("v41_source", self.long_kv_source_prefix)
+                if self.role.is_kv_source:
+                    shared[source] = self._tree_long_source(
+                        attn, hidden, cos, sin, metadata, plan, workspace
+                    )
+                if self.role.is_index_source:
+                    cache, nodes, keys, index_nodes = shared[source]
+                    table = metadata.attention.block_table
+                    ratio = self.role.compress_ratio
+                    if ratio not in (1, 2):
+                        raise ValueError("V4.1 Long source must be C1 or C2")
+                    short_long = bounded and max_kv // ratio <= 512
+                    source_id = shared.get("v41_1pass_source_count", 0)
+                    shared["v41_1pass_source_count"] = source_id + 1
+                    if not short_long:
+                        slots, lengths = attn.indexer.select_tree(
+                            hidden,
+                            qr,
+                            cos,
+                            sin,
+                            keys,
+                            index_nodes,
+                            metadata.indexer.cache.block_table,
+                            self.role,
+                            self.topology,
+                            plan,
+                        )
+            inputs = build_1pass_mla_inputs(
+                plan,
+                workspace,
+                q,
+                metadata.swa.block_table,
+                swa,
+                swa_nodes,
+                short_long=short_long,
+                has_long_context=has_long,
+                index_source_id=source_id,
+                ratio=ratio,
+                long_table=table,
+                long_history=cache,
+                long_nodes=nodes,
+                long_slots=slots,
+                long_len=lengths,
+            )
+            result, _ = torch.ops._C_ascend.npu_sparse_flash_mla(
+                q, sinks=attn.attn_sink.float(), softmax_scale=attn.softmax_scale, **inputs
+            )
+            self._apply_rotary(attn, result, cos, sin, inverse=True)
+            if not plan["hidden_slice_ok"]:
+                scattered = result.new_zeros((hidden_states.shape[0], result.shape[1], result.shape[2]))
+                scattered.index_copy_(0, plan["hidden_ids"], result)
+                result = scattered
+            return self._project_output(attn, result, hidden_states, metadata, projected=output)
+
         use_p0 = os.getenv("VLLM_TREE_P0_SHARED", "1") != "0"
         one = use_p0 and plan["n_req"] == 1 and 0 < plan["n"] <= 128
         packed = one and (os.getenv("VLLM_TREE_P0_PACKED", "0") == "1" or plan.get("p0_single_sequence", False) is True)

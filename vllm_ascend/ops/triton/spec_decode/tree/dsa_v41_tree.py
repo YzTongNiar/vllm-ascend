@@ -177,6 +177,27 @@ def merge_tree_indexer_topk(
     enumerate the entire prefix, ignoring QLI padding and candidate filters.
     No host branch depends on replay-time lengths or tree topology.
     """
+    import os
+
+    joint_mode = os.getenv("VLLM_TREE_FAST_JOINT_TOPK", "triton").strip().lower()
+    if joint_mode not in ("off", "bf16", "fp16", "triton"):
+        raise ValueError(f"Invalid VLLM_TREE_FAST_JOINT_TOPK={joint_mode!r}")
+    if query.device.type == "npu" and joint_mode != "off":
+        from .fast_joint_topk import merge_tree_indexer_topk_fast
+
+        return merge_tree_indexer_topk_fast(
+            plan,
+            ratio,
+            prefix_indices,
+            query,
+            query_scale,
+            weights,
+            history,
+            nodes,
+            table,
+            mode=joint_mode,
+        )
+
     n = plan["n"]
     prefix = plan["start"][:, None] // ratio
     selected = prefix_indices.reshape(n, 512).int()

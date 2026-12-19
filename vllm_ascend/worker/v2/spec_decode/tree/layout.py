@@ -137,6 +137,34 @@ def finalize_tree_layout_from_state(
     remains available for CPU tests and explicit fallback callers.
     """
     if not force_torch and priority.device.type == "npu":
+        import os
+
+        if (
+            os.getenv("VLLM_TREE_FUSED_LAYOUT", "1") != "0"
+            and 1 <= out.tokens.shape[1] <= 63
+            and priority.shape[1] <= 256
+            and 0 <= num_nodes <= min(priority.shape[1], out.tokens.shape[1])
+        ):
+            from vllm_ascend.ops.triton.spec_decode.tree.fused_layout import (
+                prune_and_finalize_tree_layout_triton,
+            )
+
+            prune_and_finalize_tree_layout_triton(
+                priority,
+                state_tokens,
+                state_depths,
+                state_parents,
+                out.tokens,
+                out.depths,
+                out.parents,
+                out.first_child,
+                out.next_sibling,
+                out.visibility,
+                num_nodes,
+            )
+            out.num_nodes[:] = num_nodes
+            return out
+
         from vllm_ascend.ops.triton.spec_decode.tree.prune_layout import (
             prune_tree_layout_triton,
         )
