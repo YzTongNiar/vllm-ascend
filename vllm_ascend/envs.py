@@ -29,6 +29,7 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_ASCEND_TREE_O2_SWA": lambda: os.getenv("VLLM_ASCEND_TREE_O2_SWA", "0") == "1",
     "VLLM_ASCEND_TREE_O1_PRIVATE": lambda: os.getenv("VLLM_ASCEND_TREE_O1_PRIVATE", "0") == "1",
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which

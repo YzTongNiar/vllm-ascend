@@ -495,7 +495,8 @@ class TreeFullGraphManager:
         # whose Python loop bounds or request layout differ.
         from vllm_ascend import envs
 
-        key = (desc, tuple(layout["qsl_cpu"]), capacity, envs.VLLM_ASCEND_TREE_O1_PRIVATE)
+        o1 = envs.VLLM_ASCEND_TREE_O1_PRIVATE
+        key = (desc, tuple(layout["qsl_cpu"]), capacity, o1, o1 and envs.VLLM_ASCEND_TREE_O2_SWA)
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)
         if target is None:

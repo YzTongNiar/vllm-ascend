@@ -967,6 +967,7 @@ class AscendDSAV41Impl:
                 swa_nodes,
                 short_long=short_long,
                 enabled=envs.VLLM_ASCEND_TREE_O1_PRIVATE,
+                compact_swa=envs.VLLM_ASCEND_TREE_O2_SWA,
                 has_long_context=has_long,
                 index_source_id=source_id,
                 ratio=ratio,

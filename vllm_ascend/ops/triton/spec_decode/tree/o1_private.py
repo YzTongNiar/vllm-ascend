@@ -35,7 +35,7 @@ def _init(plan, workspace, q, cmp_block):
 
 
 def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
-                    enabled=False, cmp_block=128, short_long, has_long_context,
+                    enabled=False, compact_swa=False, cmp_block=128, short_long, has_long_context,
                     index_source_id=None, ratio=None, long_table=None, long_history=None,
                     long_nodes=None, long_slots=None, long_len=None):
     """Caller owns one fresh query_metadata per eager forward or graph capture.
@@ -43,7 +43,7 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
     All layers in one Long group share a source selection and are serialized.
     Borrow the returned inputs for one MLA. Never write canonical history here.
     """
-    if not has_long_context or not eligible(plan, q, enabled):
+    if not eligible(plan, q, enabled) or (not has_long_context and not compact_swa):
         return b4.build_1pass_mla_inputs(
             plan, workspace, q, swa_table, swa_history, swa_nodes, short_long=short_long,
             has_long_context=has_long_context, index_source_id=index_source_id, ratio=ratio,
@@ -59,6 +59,17 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
     if state["cmp_block"] != cmp_block:
         raise ValueError("CMP block size changed within a graph")
     pages = state["pages"]
+    if not has_long_context:
+        # These layers consume only two B4 pages before any Long source.
+        # All layers execute serially. Only scratch is borrowed, never history.
+        if "active" in state:
+            raise RuntimeError("SWA-only layer after Long source")
+        if "swa_only" not in state:
+            idx, lengths = p0.build_tree_swa_shared_indices_triton(plan)
+            table = torch.arange(2, dtype=torch.int32, device=q.device).repeat(n, 1)
+            state["swa_only"] = b4._inputs(plan, q, pages[:2], table, idx, lengths)
+        p0.gather_tree_swa_shared_triton(plan, swa_table, swa_history, swa_nodes, pages[:2])
+        return state["swa_only"]
     p0.gather_tree_rows_fast(plan, state["sw"], 1, swa_table, swa_history, swa_nodes, pages[:n])
     if index_source_id is not None:
         if ratio not in (1, 2) or long_slots.shape != (n, 1, 512) or long_len.shape != (n, 1):
