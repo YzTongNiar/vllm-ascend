@@ -496,6 +496,9 @@ class TreeFullGraphManager:
         from vllm_ascend import envs
 
         o1 = envs.VLLM_ASCEND_TREE_O1_PRIVATE
+        if o1:
+            from vllm_ascend.ops.triton.spec_decode.tree.o1_private import o1_capacity
+            o1 = o1_capacity(capacity)
         key = (desc, tuple(layout["qsl_cpu"]), capacity, o1, o1 and envs.VLLM_ASCEND_TREE_O2_SWA)
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)

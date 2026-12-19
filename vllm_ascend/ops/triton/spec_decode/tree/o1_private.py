@@ -6,6 +6,17 @@ from vllm_ascend.ops.triton.spec_decode.tree import dsa_v41_tree_1pass as b4
 from vllm_ascend.ops.triton.spec_decode.tree import dsa_v41_tree_p0 as p0
 
 
+def o1_capacity(cap):
+    if type(cap) is not int:
+        return False
+    if cap in (2048, 4096):
+        return True
+    from vllm_ascend import envs
+
+    return envs.VLLM_ASCEND_TREE_O1_LONG and (
+        cap in (8192, 16384, 32768) or (cap == 65536 and envs.VLLM_ASCEND_TREE_O1_LONG_64K))
+
+
 def eligible(plan, q, enabled):
     # max_kv comes from chain_pack: exact host bound or next power of two.
     # Even the smallest replay of the 2048 gear has start >= 1025-8.
@@ -13,7 +24,7 @@ def eligible(plan, q, enabled):
     return (enabled and plan["n_req"] == 1 and plan["n"] in (16, 24)
             and q.shape == (plan["n"], 8, 512) and q.dtype == torch.bfloat16
             and q.device.type == "npu" and plan.get("max_q") == 8
-            and type(cap) is int and cap in (2048, 4096))
+            and o1_capacity(cap))
 
 
 def _init(plan, workspace, q, cmp_block):
