@@ -493,7 +493,9 @@ class TreeFullGraphManager:
         capacity = triton.next_power_of_2(max(layout["start_cpu"]) + layout["max_depth"] + 1)
         # Exact boundaries cover short final trees without reusing a graph
         # whose Python loop bounds or request layout differ.
-        key = (desc, tuple(layout["qsl_cpu"]), capacity)
+        from vllm_ascend import envs
+
+        key = (desc, tuple(layout["qsl_cpu"]), capacity, envs.VLLM_ASCEND_TREE_O1_PRIVATE)
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)
         if target is None:

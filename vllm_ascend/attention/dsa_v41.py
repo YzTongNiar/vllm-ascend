@@ -922,9 +922,8 @@ class AscendDSAV41Impl:
             and plan["n_req"] == 1
             and 0 < plan["n"] <= 128
         ):
-            from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_1pass import (
-                build_1pass_mla_inputs,
-            )
+            from vllm_ascend import envs
+            from vllm_ascend.ops.triton.spec_decode.tree.o1_private import build_o1_inputs
 
             has_long = self.role.has_long_context
             max_kv = plan.get("max_kv")
@@ -959,7 +958,7 @@ class AscendDSAV41Impl:
                             self.topology,
                             plan,
                         )
-            inputs = build_1pass_mla_inputs(
+            inputs = build_o1_inputs(
                 plan,
                 workspace,
                 q,
@@ -967,6 +966,7 @@ class AscendDSAV41Impl:
                 swa,
                 swa_nodes,
                 short_long=short_long,
+                enabled=envs.VLLM_ASCEND_TREE_O1_PRIVATE,
                 has_long_context=has_long,
                 index_source_id=source_id,
                 ratio=ratio,
