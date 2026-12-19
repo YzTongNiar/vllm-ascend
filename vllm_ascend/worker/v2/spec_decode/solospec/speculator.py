@@ -46,6 +46,14 @@ from vllm_ascend.worker.v2.spec_decode.solospec.config import (
     MAX_SOLOSPEC_NUM_TOKENS,
     SoloSpecSpeculatorConfig,
 )
+from vllm_ascend.worker.v2.spec_decode.solospec.fa3 import (
+    FA3_GRAPH_BUCKETS,
+    FA3Prefix,
+    fa3_pages,
+    live_page_table,
+    logical_kv,
+    prepare_fa3_prefix,
+)
 from vllm_ascend.worker.v2.spec_decode.solospec.kv import compact_prefix
 from vllm_ascend.worker.v2.spec_decode.solospec.state import build_gdn_groups, load_gdn_state, resolve_gdn_slots
 
@@ -388,6 +396,8 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         self.use_fused_ops: bool = opts["use_fused_ops"]
         self.use_litetree_chain: bool = opts["use_litetree_chain"]
         self.slice_lm_head: bool = opts["slice_lm_head"]
+        self.use_fa3: bool = opts["use_fa3"]
+        self.use_fa3_target: bool = opts["use_fa3_target"]
 
         self.use_draft_graph = opts["use_draft_graph"] and not vllm_config.model_config.enforce_eager
         self._draft_graphs: dict[tuple[int, int], Any] = {}
@@ -487,6 +497,14 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         self.fa_head_dim = sa0.head_dim
         self.fa_scale = sa0.scaling
         self.fa_layer_name = getattr(sa0.attn, "layer_name", None)
+        if self.use_fa3_target:
+            from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionImpl
+
+            for idx in self.fa_indices:
+                impl = self.layers[idx].self_attn.attn.impl
+                if not isinstance(impl, AscendFlashAttentionImpl):
+                    raise RuntimeError(f"SoloSpec requested FA3 but target layer {idx} uses {type(impl).__name__}")
+            logger.info("SoloSpec verified FA3 implementations on %d target attention layers.", len(self.fa_indices))
 
         return _SoloSpecDraftModule(self.scorer)
 
@@ -589,6 +607,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         gdn_slots: torch.Tensor,
         prefix_mask: torch.Tensor | None = None,
         dynamic_fia: bool = False,
+        fa3: FA3Prefix | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run read-only 64-layer draft forward with draft-only LoRA enabled."""
         batch_size, q_len = token_ids.shape
@@ -608,6 +627,10 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         gdn_ssm_idx = gdn_init_idx + 1
         use_triton = self.use_fused_ops and self.device.type == "npu"
         prefix_lengths = positions[:, :1].contiguous()
+        if self.use_fa3 and max(prefix_lens) > 0 and fa3 is None:
+            raise RuntimeError("SoloSpec FA3 requires device lengths and scheduler metadata")
+        if fa3 is not None:
+            fa_block_table = live_page_table(fa_block_table, prefix_lengths, self._physical_block_size)
         pack_kv = use_triton and min(prefix_lens) > 0 and self.fa_num_kv * self.fa_head_dim == 256
 
         self.lora_ctrl["mode"] = "all"
@@ -708,11 +731,16 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                     sa = layer.self_attn
                     q_t, k_t, v_t, gate = self._project_fa_qkv_gate(sa, hidden_states, flat_pos)
                     k_cache, v_cache = _extract_fa_kv_cache(sa.attn)
+                    if self.use_fa3:
+                        k_cache, v_cache = logical_kv(k_cache, v_cache, self.fa_num_kv)
                     fa_bs = int(k_cache.shape[1]) if k_cache.ndim >= 2 else self.fa_block_size
                     table = fa_block_table
                     # Hybrid pages interleave K/V. Passing a whole strided arena to FIA can
                     # allocate GiB-sized contiguous temporaries even for a one-page request.
-                    if pack_kv and fa_bs == 128:
+                    if fa3 is not None:
+                        if fa_bs != self._physical_block_size:
+                            raise ValueError("SoloSpec FA3 requires a common page size across attention layers")
+                    elif pack_kv and fa_bs == 128:
                         cols = table.shape[1] if dynamic_fia else (max(prefix_lens) + fa_bs - 1) // fa_bs
                         if cols > table.shape[1]:
                             raise ValueError("SoloSpec prefix exceeds the available full-attention block table")
@@ -727,7 +755,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                         prefix_lens,
                         self.fa_scale,
                         fa_bs,
-                        prefix_attn_fn=_capture_prefix_fia if dynamic_fia else None,
+                        prefix_attn_fn=_capture_prefix_fia if dynamic_fia else fa3,
                         prefix_mask=prefix_mask,
                     ).reshape(total_tokens, self.fa_num_q * self.fa_head_dim)
                     if gate is not None:
@@ -808,19 +836,21 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                 out[b] = logits_b[:num_steps].argmax(dim=-1)
         return out
 
-    def _graph_propose(self, tokens, positions, blocks, slots, lengths):
+    def _graph_propose(self, tokens, positions, blocks, slots, lengths, fa3: FA3Prefix | None = None):
         """Capture once per batch and page capacity. Target caches stay read-only."""
         batch = tokens.shape[0]
         key = (batch, blocks.shape[1])
-        dynamic = blocks.shape[1] > 2
+        dynamic = fa3 is None and blocks.shape[1] > 2
         inputs = tokens, positions, blocks, slots
+        if fa3 is not None:
+            inputs += tuple(fa3)
         if key not in self._draft_graphs:
             buffers = tuple(x.contiguous().clone() for x in inputs)
             stream = torch.npu.Stream()
             stream.wait_stream(torch.npu.current_stream())
             with torch.npu.stream(stream):
                 for _ in range(2):
-                    expected = self._graph_body(*buffers, lengths)
+                    expected = self._graph_body(*buffers[:4], lengths, *buffers[4:])
             torch.npu.synchronize()
             if dynamic:
                 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
@@ -831,7 +861,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                 graph = torch.npu.NPUGraph()
                 update_stream = None
             with torch.npu.graph(graph, stream=stream):
-                output = self._graph_body(*buffers, lengths, capture_dynamic=dynamic)
+                output = self._graph_body(*buffers[:4], lengths, *buffers[4:], capture_dynamic=dynamic)
             if dynamic and len(graph.tasks) != len(self.fa_indices):
                 raise RuntimeError("Missing SoloSpec prefix attention graph tasks")
             # Keep this exact scratch allocation alive even if a larger batch
@@ -840,16 +870,28 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
             if not torch.equal(output, expected):
                 raise RuntimeError("SoloSpec draft graph differs from same-shape eager chain")
             self._draft_graphs[key] = graph, buffers, output, self._scratch_ssm, stream, update_stream
-            logger.info("SoloSpec draft ACLGraph replay verified B=%d Q=32 prefix_bucket=%d", batch, key[1] * 128)
+            logger.info(
+                "SoloSpec draft ACLGraph replay verified B=%d Q=32 prefix_bucket=%d backend=%s",
+                batch,
+                key[1] * 128,
+                "FA3" if fa3 is not None else "FIA",
+            )
             return output
         graph, buffers, output, _, _, update_stream = self._draft_graphs[key]
         for dst, src in zip(buffers, inputs, strict=True):
+            if dst.shape != src.shape or dst.dtype != src.dtype:
+                raise RuntimeError("SoloSpec graph input geometry changed")
             dst.copy_(src)
         _replay_draft(graph, update_stream, lengths)
         return output
 
-    def _graph_body(self, tokens, positions, blocks, slots, lengths, capture_dynamic=False):
+    def _graph_body(self, tokens, positions, blocks, slots, lengths, *fa3_buffers, capture_dynamic=False):
         batch, q_len = tokens.shape
+        if fa3_buffers:
+            hidden, logits = self._run_draft_forward(
+                tokens, positions, lengths, blocks, slots, fa3=FA3Prefix(*fa3_buffers)
+            )
+            return self._select_draft_tokens(hidden, logits, tokens[:, 0], self.num_speculative_steps)
         table, mask = blocks, None
         if blocks.shape[1] == 2:
             table, mask = _masked_prefix(positions[:, :1], blocks, q_len)
@@ -888,7 +930,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
 
         mapping = input_batch.idx_mapping[:num_reqs].long()
         counts = num_sampled[:num_reqs]
-        # One compact host read for the dynamic batch and FIA's list-valued lengths.
+        # One host read selects the active requests and the graph bucket.
         valid = (mapping >= 0) & (counts > 0)
         if self.device.type == "cpu" and not valid.any():
             return draft_out
@@ -933,11 +975,13 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
             counts,
         )
 
-        if self.use_draft_graph and not self._physical_block_size:
-            cache, _ = _extract_fa_kv_cache(self.layers[self.fa_indices[0]].self_attn.attn)
+        if (self.use_draft_graph or self.use_fa3) and not self._physical_block_size:
+            cache, value_cache = _extract_fa_kv_cache(self.layers[self.fa_indices[0]].self_attn.attn)
+            if self.use_fa3:
+                cache, _ = logical_kv(cache, value_cache, self.fa_num_kv)
+                self._fa3_dtype = cache.dtype
             self._physical_block_size = cache.shape[1]
-        pages = 2 if max(prefix_lens) <= 256 else 8
-        if (
+        graph_eligible = (
             self.use_draft_graph
             and self.device.type == "npu"
             and batch_size <= 2
@@ -945,14 +989,36 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
             and q_len == 32
             and num_steps == self.num_speculative_steps
             and min(prefix_lens) > 0
-            and max(prefix_lens) <= 1024
-            and fa_bt.shape[1] >= pages
             and self._physical_block_size == 128
-            and (pages == 2 or (self.use_fused_ops and self.fa_num_kv == 1 and self.fa_head_dim == 256))
-        ):
-            selected = self._graph_propose(token_ids, positions, fa_bt[:, :pages], gdn_slots, prefix_lens)
+        )
+        fa3 = None
+        if self.use_fa3:
+            graph_eligible = graph_eligible and max(prefix_lens) <= FA3_GRAPH_BUCKETS[-1]
+            pages = fa3_pages(max(prefix_lens), self._physical_block_size, fa_bt.shape[1], graph_eligible)
+            fa_bt = fa_bt[:, :pages]
+            fa3 = prepare_fa3_prefix(
+                positions,
+                prefix_lens,
+                pages,
+                self._physical_block_size,
+                self.fa_num_q,
+                self.fa_num_kv,
+                self.fa_head_dim,
+                self._fa3_dtype,
+            )
+            logger.info_once("SoloSpec draft prefix uses noncausal paged FA3 with device sequence lengths")
         else:
-            hidden, logits = self._run_draft_forward(token_ids, positions, prefix_lens, fa_bt, gdn_slots)
+            pages = 2 if max(prefix_lens) <= 256 else 8
+            graph_eligible = (
+                graph_eligible
+                and max(prefix_lens) <= 1024
+                and fa_bt.shape[1] >= pages
+                and (pages == 2 or (self.use_fused_ops and self.fa_num_kv == 1 and self.fa_head_dim == 256))
+            )
+        if graph_eligible:
+            selected = self._graph_propose(token_ids, positions, fa_bt[:, :pages], gdn_slots, prefix_lens, fa3)
+        else:
+            hidden, logits = self._run_draft_forward(token_ids, positions, prefix_lens, fa_bt, gdn_slots, fa3=fa3)
             selected = self._select_draft_tokens(hidden, logits, anchors, num_steps=num_steps)
 
         draft_out[:, :num_steps].index_copy_(0, active_b_t, selected.to(draft_out.dtype))

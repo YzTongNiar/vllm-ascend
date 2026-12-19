@@ -516,11 +516,26 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _select_attn_backend_cls(cls, attn_selector_config) -> str:
+        from vllm.config import get_current_vllm_config_or_none
+
         use_compress = getattr(attn_selector_config, "use_compress", False)
         use_mla = attn_selector_config.use_mla
         use_sparse = attn_selector_config.use_sparse
         key = (use_mla, use_sparse)
         backend_key = (*key, use_compress)
+
+        # The SoloSpec draft runs its own read-only attention. Only the target
+        # backbone may opt into the device-tiling FA3 backend here.
+        config = get_current_vllm_config_or_none()
+        spec = getattr(config, "speculative_config", None)
+        # MRV2 stores registered out-of-tree names in custom_method. The
+        # inherited built-in method is None for a self-drafter like SoloSpec.
+        if getattr(spec, "custom_method", None) == "solospec" and (spec.speculator_options or {}).get("use_fa3_target"):
+            from vllm.compilation import backends
+
+            if backends.model_tag == "backbone":
+                _require_solospec_fa3_target(config, backend_key, attn_selector_config)
+                return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
@@ -2325,6 +2340,52 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
+
+
+def _require_solospec_fa3_target(config, backend_key, selector) -> None:
+    """Fail closed on explicit SoloSpec target FA3 requests outside the A3 TP4 path."""
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    profile = get_current_hardware_profile()
+    if (
+        get_ascend_device_type() is not AscendDeviceType.A3
+        or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3)
+        or FlashAttentionNpu3Model.QWEN not in profile.flash_attn_npu_3_models
+    ):
+        raise ValueError("SoloSpec use_fa3_target requires an A3 with Qwen FA3 support")
+    model = config.model_config
+    text = model.hf_text_config
+    if (
+        "Qwen3_5ForConditionalGeneration" not in (model.hf_config.architectures or ())
+        or text.num_attention_heads != 24
+        or text.num_key_value_heads != 4
+        or selector.head_size != 256
+        or config.parallel_config.tensor_parallel_size != 4
+        or config.speculative_config.num_speculative_tokens != 15
+    ):
+        raise ValueError("SoloSpec use_fa3_target requires Qwen3_5ForConditionalGeneration (24Q/4KV, D256), TP4, K15")
+    try:
+        module = import_module("flash_attn_npu_3")
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("SoloSpec use_fa3_target requires a working flash_attn_npu_3 installation") from exc
+    for name in ("flash_attn_with_kvcache", "get_scheduler_metadata"):
+        if not callable(getattr(module, name, None)):
+            raise RuntimeError(f"SoloSpec use_fa3_target requires flash_attn_npu_3.{name}")
+    if (
+        backend_key != (False, False, False)
+        or selector.use_pcp
+        or selector.dtype != torch.bfloat16
+        or model.dtype != torch.bfloat16
+        or selector.kv_cache_dtype not in (None, "auto", "bfloat16")
+        or config.cache_config.cache_dtype not in ("auto", "bfloat16")
+        or not _validate_fa3_common_constraints(config, selector)
+        or not _validate_fa3_global_constraints(config, allow_local_draft=False)
+    ):
+        raise ValueError(
+            "SoloSpec use_fa3_target requires dense BF16 decoder attention, BF16 KV and fixed verification"
+        )
+    logger.info_once("SoloSpec target selected flash_attn_npu_3 (A3 TP4, BF16, D256, K15).")
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:

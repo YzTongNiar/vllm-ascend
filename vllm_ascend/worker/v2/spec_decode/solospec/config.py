@@ -45,8 +45,12 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
       - ``use_litetree_chain`` (bool, default True): Score and select the draft
         chain with ``AscendLiteTreeScorer``; falls back to diffusion argmax when
         False.
+      - ``use_fa3`` (bool, default False): Use noncausal paged FA3 for the
+        draft prefix, with device lengths and graph buckets through 32768.
+      - ``use_fa3_target`` (bool, default False): Select FA3 on the target
+        independently of the draft prefix backend.
       - ``use_draft_graph`` (bool, default False): Capture TP4 Q32 B1/B2 proposals
-        on A3. Prefixes through 256 tokens use a masked graph. With fused
+        on A3. With FIA, prefixes through 256 tokens use a masked graph. With fused
         operations, one local KV head and dimension 256, prefixes through
         1024 use updatable paged attention. Other lengths run eagerly.
       - ``slice_lm_head`` (bool, default True): Project LM head only on the mask
@@ -68,6 +72,8 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
             "use_litetree_chain",
             "slice_lm_head",
             "use_draft_graph",
+            "use_fa3",
+            "use_fa3_target",
         }
     )
 
@@ -98,7 +104,14 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
                 f"solospec draft_block_size must be in [{num_speculative_tokens + 1}, "
                 f"{MAX_SOLOSPEC_NUM_TOKENS + 1}], got {draft_block_size!r}"
             )
-        for flag in ("use_fused_ops", "use_litetree_chain", "slice_lm_head", "use_draft_graph"):
+        for flag in (
+            "use_fused_ops",
+            "use_litetree_chain",
+            "slice_lm_head",
+            "use_draft_graph",
+            "use_fa3",
+            "use_fa3_target",
+        ):
             if flag in opts and not isinstance(opts[flag], bool):
                 raise ValueError(f"solospec {flag} must be a bool, got {opts[flag]!r}")
         return {
@@ -108,6 +121,8 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
             "use_fused_ops": opts.get("use_fused_ops", True),
             "use_litetree_chain": opts.get("use_litetree_chain", True),
             "use_draft_graph": opts.get("use_draft_graph", False),
+            "use_fa3": opts.get("use_fa3", False),
+            "use_fa3_target": opts.get("use_fa3_target", False),
             "slice_lm_head": opts.get("slice_lm_head", True),
         }
 
