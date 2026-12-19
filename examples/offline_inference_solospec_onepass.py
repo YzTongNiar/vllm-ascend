@@ -32,6 +32,15 @@ def main(args):
         compilation_config={"mode": 0, "cudagraph_mode": "NONE"},
         additional_config={"ascend_compilation_config": {"fuse_qknorm_rope": False}},
     )
+    try:
+        _run(llm, args)
+    finally:
+        # Allow HCCL and compiler subprocesses to exit before the parent
+        # process manager tears down shared-memory queues.
+        llm.llm_engine.engine_core.shutdown(timeout=60)
+
+
+def _run(llm, args):
     prompt = llm.get_tokenizer().encode(args.prompt)
     if not prompt or not 0 <= args.prefix <= 4096:
         raise ValueError("Expected a nonempty prompt and prefix length within 4096 tokens")

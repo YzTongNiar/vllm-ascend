@@ -11,6 +11,8 @@ The example uses the V2 runner. It temporarily swaps 176 projections and restore
 Do not send concurrent requests to this worker. Keep prompt length plus output budget plus 31 positions within 4096.
 
 ```bash
+# Allow vLLM workers enough time to close HCCL and compiler processes.
+export VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=40
 python examples/offline_inference_solospec_onepass.py --model "$MODEL" --out eager.json
 python examples/offline_inference_solospec_onepass.py --model "$MODEL" --out graph.json --graph --prefix 127
 python examples/offline_inference_solospec_onepass.py --model "$MODEL" --out generate.json \
@@ -26,3 +28,13 @@ Verification calls `verify_synthetic_onepass` between independent greedy vLLM ge
 The AR control uses FA3 through an explicit worker extension selection. One-Pass uses a private FA3 causal prefill, then one packed 64-row backbone forward per round. Rows 0–31 verify a tree, row 32 repeats the pending root and rows 33–63 draft. FA3 reads the committed prefix. A masked local attention uses FP32 log-sum-exp to combine the two contributions. Only accepted verifier rows advance KV, GDN and convolution state.
 
 The outer vLLM engine runs eagerly. Only the fixed Q64 forward is captured on request. Metadata preparation, sampling, CPU tree construction and commit run outside the graph. Each RPC owns its private caches and graph. This example does not enable continuous batching, scheduler-managed speculative slots or OpenAI serving.
+
+## Recheck artifacts
+
+Save stdout and stderr in a sibling `.log` and the process return code in a sibling `.exit` with the same basename as each JSON. The audit verifies the per-rank trace, model and FA3 evidence and flags shutdown warnings. The reference check needs the original SoloSpec Qwen One-Pass serving directory in `REF`.
+
+```bash
+python tools/check_solospec_onepass.py . --run eager graph --require-cross-page
+python tools/check_onepass_head_reference.py --head "$REF/head.py" \
+  --runtime "$REF/qwen_onepass_runtime.py" --all-commits --out ref.json
+```
