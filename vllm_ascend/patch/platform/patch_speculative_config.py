@@ -274,3 +274,19 @@ def _install_qwen4_exp_speculative_patch() -> None:
 
 
 _install_qwen4_exp_speculative_patch()
+
+
+def _register_solospec_method() -> None:
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
+        registered_speculative_methods,
+    )
+
+    if "solospec" not in registered_speculative_methods():
+        register_speculative_method(
+            "solospec",
+            "vllm_ascend.worker.v2.spec_decode.solospec.config.SoloSpecSpeculatorConfig",
+        )
+
+
+_register_solospec_method()
