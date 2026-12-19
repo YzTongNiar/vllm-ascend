@@ -410,15 +410,10 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self._dspark_ctx_kv_wrapped = True
 
     def _dsv4_draft_is_prefilling(self, is_prefilling_np, num_reqs: int | None = None):
-        """Preserve real request phases and clear padded draft rows."""
-        n_req = int(num_reqs) if num_reqs is not None else int(self.max_num_reqs)
-        out = np.zeros(self.max_num_reqs, dtype=bool)
-        if is_prefilling_np is None:
-            return torch.from_numpy(out)
-        src = np.asarray(is_prefilling_np, dtype=bool)
-        n = min(n_req, src.shape[0], out.shape[0])
-        out[:n] = src[:n]
-        return torch.from_numpy(out)
+        # DSpark draft queries always use fixed-width decode. Keep num_prefills == 0
+        # so use_cache=True refreshes ACLGraph's persistent RoPE buffers on
+        # Replay-1 after target prefill.
+        return torch.zeros(self.max_num_reqs, dtype=torch.bool)
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         if not self._dsv4_dspark_draft:
