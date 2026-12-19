@@ -45,7 +45,10 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
       - ``use_litetree_chain`` (bool, default True): Score and select the draft
         chain with ``AscendLiteTreeScorer``; falls back to diffusion argmax when
         False.
-      - use_draft_graph (bool, default False): Capture short B1/B2 proposals on A3.
+      - ``use_draft_graph`` (bool, default False): Capture TP4 Q32 B1/B2 proposals
+        on A3. Prefixes through 256 tokens use a masked graph. With fused
+        operations, one local KV head and dimension 256, prefixes through
+        1024 use updatable paged attention. Other lengths run eagerly.
       - ``slice_lm_head`` (bool, default True): Project LM head only on the mask
         rows during drafting.
     """

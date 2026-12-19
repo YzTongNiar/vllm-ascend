@@ -35,6 +35,7 @@ from vllm_ascend.worker.v2.spec_decode.solospec.speculator import (
     _extract_conv_history,
     _masked_prefix,
     _normalize_fia_lse,
+    _PrefixLengths,
     split_bidirectional_attention,
 )
 
@@ -330,6 +331,34 @@ def test_graph_prefix_page_boundary_and_reordered_rows():
     table, mask = _masked_prefix(torch.tensor([[256], [1]]), torch.tensor([[4, 22], [13, -1]]), 32)
     assert table.tolist() == [[4, 22], [13, 13]]
     assert not mask[0].any() and mask[1, :, :, 1:].all()
+
+
+@pytest.mark.parametrize("cols,lengths", [(2, [128, 256]), (8, [47, 1024]), (8, [257, 256])])
+def test_draft_graph_resolves_live_lengths(cols, lengths):
+    tokens = torch.zeros((2, 32), dtype=torch.long)
+    positions = torch.tensor(lengths)[:, None] + torch.arange(32)
+    blocks = torch.arange(2 * cols).view(2, cols)
+
+    def forward(ids, pos, lens, table, slots, mask, dynamic):
+        if cols == 2:
+            assert lens == [256, 256] and not dynamic
+            assert table.tolist() == [[0, 0], [2, 3]]
+            assert mask.shape == (2, 1, 32, 256)
+        else:
+            assert lens == lengths and dynamic
+            assert mask is None and table is blocks
+            assert _PrefixLengths().resolve(lens) == {"actual_seq_lengths_kv": lengths}
+        return ids, pos
+
+    spec = SimpleNamespace(
+        _run_draft_forward=forward,
+        _select_draft_tokens=lambda hidden, logits, anchors, steps: logits[:, :steps],
+        num_speculative_steps=15,
+    )
+    selected = AscendSoloSpecSpeculator._graph_body(
+        spec, tokens, positions, blocks, None, lengths, capture_dynamic=cols == 8
+    )
+    assert torch.equal(selected, positions[:, :15])
 
 
 def test_compact_prefix_reads_only_live_interleaved_kv():
