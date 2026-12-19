@@ -27,6 +27,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import qwen_spec_fa3_enabled
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
@@ -410,7 +411,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 self.sliding_window,
             )
             page_size = config.cache_config.block_size or 128
-            if uses_solospec_fa3_target(config):
+            if uses_solospec_fa3_target(config) or qwen_spec_fa3_enabled(config):
                 page_size = 128
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),

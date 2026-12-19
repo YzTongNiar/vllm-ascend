@@ -114,6 +114,17 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+def qwen_spec_fa3_enabled(config) -> bool:
+    """Read the per-model option using the same bool coercion as AscendConfig."""
+    extra = getattr(config, "additional_config", None)
+    if not isinstance(extra, dict) or "qwen_spec_fa3" not in extra:
+        return False
+    value = extra["qwen_spec_fa3"]
+    if isinstance(value, bool):
+        return value
+    return validate_additional_config_bool(value, "additional_config.qwen_spec_fa3")
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -694,6 +705,7 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "qwen_spec_fa3": false,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -823,6 +835,8 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    qwen_spec_fa3: bool = False
+    """Require FA3 on both sides of A3 TP4 Qwen3.8-27B K7 DSpark or DFlash2."""
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

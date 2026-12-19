@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config, qwen_spec_fa3_enabled
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     is_pooled_pcp_producer,
@@ -528,6 +528,10 @@ class NPUPlatform(Platform):
         # The SoloSpec draft runs its own read-only attention. Only the target
         # backbone may opt into the device-tiling FA3 backend here.
         config = get_current_vllm_config_or_none()
+        if qwen_spec_fa3_enabled(config):
+            _require_qwen_spec_fa3(config, backend_key, attn_selector_config)
+            return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
+
         if uses_solospec_fa3_target(config):
             from vllm.compilation import backends
 
@@ -2389,6 +2393,49 @@ def _require_solospec_fa3_target(config, backend_key, selector) -> None:
         "SoloSpec target selected flash_attn_npu_3 (A3 TP4, BF16, D256, %s).",
         "One-Pass AR control" if ar_control else "K15",
     )
+
+
+def _require_qwen_spec_fa3(config, backend_key, selector) -> None:
+    """Opt in both Qwen3.8 target and fixed-width draft, without silent fallback."""
+    from vllm.compilation import backends
+
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    spec = config.speculative_config
+    method = getattr(spec, "method", None)
+    arch = {"dspark": "Qwen3DSparkModel", "dflash": "DFlash2DraftModel"}.get(method)
+    draft = getattr(spec, "draft_model_config", None)
+    model = config.model_config
+    tag = backends.model_tag
+    profile = get_current_hardware_profile()
+    if (
+        get_ascend_device_type() is not AscendDeviceType.A3
+        or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3)
+        or FlashAttentionNpu3Model.QWEN not in profile.flash_attn_npu_3_models
+        or "Qwen3_5ForConditionalGeneration" not in (model.hf_config.architectures or ())
+        or model.hf_text_config.num_attention_heads != 24
+        or model.hf_text_config.num_key_value_heads != 4
+        or not arch
+        or draft is None
+        or arch not in (draft.architectures or ())
+        or spec.num_speculative_tokens != 7
+        or config.parallel_config.tensor_parallel_size != 4
+        or tag not in ("backbone", f"{method}_head")
+        or selector.head_size != (256 if tag == "backbone" else 128)
+        or backend_key != (False, False, False)
+        or selector.use_pcp
+        or selector.dtype != torch.bfloat16
+        or model.dtype != torch.bfloat16
+        or selector.kv_cache_dtype not in (None, "auto", "bfloat16")
+        or config.cache_config.cache_dtype not in ("auto", "bfloat16")
+        or not _validate_fa3_common_constraints(config, selector)
+        or not _validate_fa3_global_constraints(config, allow_local_draft=False)
+    ):
+        raise ValueError(
+            f"qwen_spec_fa3 requires A3 TP4 BF16 Qwen3.8-27B and K7 DSpark or DFlash2, got {method=} {tag=} {arch=}"
+        )
+    logger.info_once("Qwen speculative FA3 enabled for %s (%s, D%d)", tag, method, selector.head_size)
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
