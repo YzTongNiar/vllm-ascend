@@ -65,7 +65,7 @@ class AscendSoloSpecEngine:
     def __init__(
         self,
         language_model,
-        pair_dir: str,
+        pair_dir: str | None,
         device: torch.device,
         max_seq_len: int = 8704,
         use_fused_ops: bool = True,
@@ -82,6 +82,13 @@ class AscendSoloSpecEngine:
         self.aligned_max_kv = self.max_blocks * BLOCK_SIZE
 
         self.lora_ctrl = {"mode": "off", "slice_start": 33, "slice_end": 64}
+        self._init_adapters(pair_dir, device)
+        self._init_arenas(device)
+        self._init_timing_weights()
+
+    def _init_adapters(self, pair_dir, device):
+        if pair_dir is None:
+            raise ValueError("Two-Pass weights are required by the legacy engine")
         attached, rank, scale = attach_twopass_lora(self.model, pair_dir, self.lora_ctrl, device)
         if self.tp_rank == 0:
             print(f"[SoloSpec] Attached real Two-Pass LoRA: {attached} layers, r={rank}, scale={scale}", flush=True)
@@ -97,6 +104,7 @@ class AscendSoloSpecEngine:
             tp_all_reduce_fn=tensor_model_parallel_all_reduce if self.tp_size > 1 else None,
         )
 
+    def _init_arenas(self, device):
         # Classify 64 layers and allocate persistent KV & GDN state buffers
         self.layers = list(self.model.model.layers)
         self.fa_indices = [i for i, l in enumerate(self.layers) if l.layer_type == "full_attention"]
@@ -178,6 +186,8 @@ class AscendSoloSpecEngine:
                 "actual_kv_len": [128],
             }
 
+    def _init_timing_weights(self):
+        device = self.device
         # Synthetic One-Pass scorer weights (for Step 4 latency puncturing)
         in_mlp = 147
         self.onepass_w = {
@@ -198,6 +208,33 @@ class AscendSoloSpecEngine:
             "eq": torch.zeros(31, device=device),
             "bn": torch.zeros(31, device=device),
         }
+
+    _attention_label = "fa_fia"
+
+    def _attend(self, fi, q, k, v, table, kv_len, mask, *, prefill=False):
+        """Legacy engine attention. Packed runners override this for all three phases."""
+        rows = q.shape[0]
+        out, _ = torch_npu.npu_fused_infer_attention_score(
+            q.view(1, rows, self.fa_num_q, self.fa_head_dim),
+            self.k_views[fi],
+            self.v_views[fi],
+            num_heads=self.fa_num_q,
+            num_key_value_heads=self.fa_num_kv,
+            input_layout="BSND",
+            scale=self.fa_scale,
+            atten_mask=mask,
+            sparse_mode=0,
+            block_table=table,
+            block_size=BLOCK_SIZE,
+            actual_seq_lengths=[rows],
+            actual_seq_lengths_kv=[kv_len],
+        )
+        return out
+
+    def _prefill_mask(self, length, width):
+        mask = torch.ones((1, 1, length, width), dtype=torch.bool, device=self.device)
+        mask[0, 0, :, :length] = torch.triu(mask[0, 0, :, :length], diagonal=1)
+        return mask
 
     def reset_state(self):
         self.prefix_len = 0
@@ -314,23 +351,9 @@ class AscendSoloSpecEngine:
 
                 if mark is not None:
                     mark("fa_kv_write")
-                attn_out, _ = torch_npu.npu_fused_infer_attention_score(
-                    q.view(1, T, self.fa_num_q, self.fa_head_dim),
-                    self.k_views[fi],
-                    self.v_views[fi],
-                    num_heads=self.fa_num_q,
-                    num_key_value_heads=self.fa_num_kv,
-                    input_layout="BSND",
-                    scale=self.fa_scale,
-                    atten_mask=fa_mask,
-                    sparse_mode=0,
-                    block_table=self.block_table,
-                    block_size=BLOCK_SIZE,
-                    actual_seq_lengths=[T],
-                    actual_seq_lengths_kv=[kv_len],
-                )
+                attn_out = self._attend(fi, q, k_3d, v_3d, self.block_table, kv_len, fa_mask)
                 if mark is not None:
-                    mark("fa_fia")
+                    mark(self._attention_label)
                 attn_out = attn_out.view(T, self.fa_num_q * self.fa_head_dim)
                 if gate is not None:
                     attn_out = attn_out * torch.sigmoid(gate)
@@ -363,8 +386,7 @@ class AscendSoloSpecEngine:
         # Causal mask for prefill [1, 1, L, aligned_kv]
         num_blks = (L + BLOCK_SIZE - 1) // BLOCK_SIZE
         aligned_kv = num_blks * BLOCK_SIZE
-        causal_mask = torch.ones((1, 1, L, aligned_kv), dtype=torch.bool, device=self.device)
-        causal_mask[0, 0, :, :L] = torch.triu(torch.ones((L, L), dtype=torch.bool, device=self.device), diagonal=1)
+        causal_mask = self._prefill_mask(L, aligned_kv)
         bt = self.block_table[:, :num_blks].contiguous()
 
         gdn_seq_lens = torch.tensor([0, L], dtype=torch.int32, device=self.device)
@@ -423,21 +445,7 @@ class AscendSoloSpecEngine:
                 self.k_caches[fi].view(-1, self.fa_num_kv, self.fa_head_dim).index_copy_(0, kv_slots, k.view(L, self.fa_num_kv, self.fa_head_dim))
                 self.v_caches[fi].view(-1, self.fa_num_kv, self.fa_head_dim).index_copy_(0, kv_slots, v.view(L, self.fa_num_kv, self.fa_head_dim))
 
-                attn_out, _ = torch_npu.npu_fused_infer_attention_score(
-                    q.view(1, L, self.fa_num_q, self.fa_head_dim),
-                    self.k_views[fi],
-                    self.v_views[fi],
-                    num_heads=self.fa_num_q,
-                    num_key_value_heads=self.fa_num_kv,
-                    input_layout="BSND",
-                    scale=self.fa_scale,
-                    atten_mask=causal_mask,
-                    sparse_mode=0,
-                    block_table=bt,
-                    block_size=BLOCK_SIZE,
-                    actual_seq_lengths=[L],
-                    actual_seq_lengths_kv=[L],
-                )
+                attn_out = self._attend(fi, q, k, v, bt, L, causal_mask, prefill=True)
                 attn_out = attn_out.view(L, self.fa_num_q * self.fa_head_dim)
                 if gate is not None:
                     attn_out = attn_out * torch.sigmoid(gate)

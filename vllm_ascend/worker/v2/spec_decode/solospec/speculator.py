@@ -141,6 +141,7 @@ def split_bidirectional_attention(
     block_size: int,
     prefix_attn_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix_mask: torch.Tensor | None = None,
+    local_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-write bidirectional draft attention over committed paged prefix + local draft block.
 
@@ -158,7 +159,8 @@ def split_bidirectional_attention(
         prefix_lens: Committed prefix lengths (length ``B``)
         scale: Attention softmax scale
         block_size: Physical KV block size
-        prefix_attn_fn: Optional override for prefix attention (used by tests)
+        prefix_attn_fn: Optional override for prefix attention (FA3 or test reference)
+        local_mask: Optional bool [B, 1, Q, Q] with True marking blocked packed edges
 
     Returns:
         ``[B, Q, H_q, D]`` tensor with ``q.dtype``.
@@ -170,6 +172,8 @@ def split_bidirectional_attention(
     k_rep = k.repeat_interleave(groups, dim=2) if groups > 1 else k
     v_rep = v.repeat_interleave(groups, dim=2) if groups > 1 else v
     scores_loc = torch.einsum("bqhd,bkhd->bhqk", q.float(), k_rep.float()) * scale
+    if local_mask is not None:
+        scores_loc = scores_loc.masked_fill(local_mask, -torch.inf)
     lse_loc = torch.logsumexp(scores_loc, dim=-1)  # [B, H_q, Q]
     probs_loc = torch.exp(scores_loc - lse_loc.unsqueeze(-1))
     out_loc = torch.einsum("bhqk,bkhd->bqhd", probs_loc, v_rep.float())  # [B, Q, H_q, D]

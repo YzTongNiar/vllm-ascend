@@ -17,6 +17,7 @@ from vllm_ascend import platform
 from vllm_ascend.device import device_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.solospec.routing import ONEPASS_WORKER_EXTENSION
 
 FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
@@ -87,10 +88,30 @@ def test_independent_fa3_routes(target, monkeypatch, draft):
     assert target.select() == FIA
 
 
+def test_only_explicit_onepass_ar_backbone_uses_fa3(target, monkeypatch):
+    config = target.config
+    spec = config.speculative_config
+    config.speculative_config = None
+    assert target.select() == FIA
+    config.parallel_config.worker_extension_cls = ONEPASS_WORKER_EXTENSION + "Other"
+    assert target.select() == FIA
+    config.parallel_config.worker_extension_cls = ONEPASS_WORKER_EXTENSION
+    assert target.select() == FA3
+    monkeypatch.setattr(backends, "model_tag", "dflash_head")
+    assert target.select() == FIA
+    monkeypatch.setattr(backends, "model_tag", "backbone")
+    config.speculative_config = spec
+    spec.num_speculative_tokens = 7
+    with pytest.raises(ValueError, match="K15"):
+        target.select()
+    spec.speculator_options = {}
+    assert target.select() == FIA
+
+
 @pytest.mark.parametrize(
     "section,field,value",
     [
-        ("speculative_config", "num_speculative_tokens", 7),
+        ("model_config", "dtype", torch.float16),
         ("parallel_config", "tensor_parallel_size", 2),
         ("parallel_config", "pipeline_parallel_size", 2),
         ("cache_config", "cache_dtype", "float16"),
@@ -101,7 +122,11 @@ def test_independent_fa3_routes(target, monkeypatch, draft):
         ("selector", "use_adaptive_verification", True),
     ],
 )
-def test_unsupported_target_raises(target, section, field, value):
+@pytest.mark.parametrize("ar_control", [False, True])
+def test_unsupported_target_raises(target, section, field, value, ar_control):
+    if ar_control:
+        target.config.speculative_config = None
+        target.config.parallel_config.worker_extension_cls = ONEPASS_WORKER_EXTENSION
     setattr(target.selector if section == "selector" else getattr(target.config, section), field, value)
     with pytest.raises(ValueError, match="use_fa3_target"):
         target.select()
@@ -125,13 +150,17 @@ def test_no_implicit_fallback_when_fa3_is_missing(target, monkeypatch):
         target.select()
 
 
-def test_target_physical_pages_and_layout(target, monkeypatch):
+@pytest.mark.parametrize("ar_control", [False, True])
+def test_target_physical_pages_and_layout(target, monkeypatch, ar_control):
     # Load the real builder with stub operator entrypoints even on CPU workers.
     monkeypatch.setitem(sys.modules, "flash_attn_npu_3", target.ops)
     spec = util.find_spec("vllm_ascend.attention.flash_attention_v3")
     module = util.module_from_spec(spec)
     spec.loader.exec_module(module)
     config = target.config
+    if ar_control:
+        config.speculative_config = None
+        config.parallel_config.worker_extension_cls = ONEPASS_WORKER_EXTENSION
     cache = config.cache_config
     cache.kv_cache_layout = "LBNHC"
     cache.get_resolved_kv_cache_layout = lambda: NS(name=cache.kv_cache_layout)
@@ -139,7 +168,21 @@ def test_target_physical_pages_and_layout(target, monkeypatch):
     for manager_size in (896, 128):
         obj = builder(NS(block_size=manager_size), [], config, torch.device("cpu"))
         assert obj.block_size == 128
-        assert obj.capture_query_len == 16
+        assert obj.capture_query_len == (1 if ar_control else 16)
+    # Warmup must register the same physical size that the builder uses,
+    # even before the worker resolves its cache layout.
+    scheduler = Mock()
+    monkeypatch.setattr(module, "_initialize_fa3_scheduler", scheduler)
+    monkeypatch.setattr(
+        module, "torch", NS(npu=NS(is_available=lambda: True, current_device=lambda: 0), device=lambda *_: "cpu")
+    )
+    module.AscendFlashAttentionImpl(6, 256, 256**-0.5, num_kv_heads=1)
+    assert scheduler.call_args.args[2] == 128
     cache.kv_cache_layout = "LBHNC"
     with pytest.raises(ValueError, match="BBND"):
         builder(NS(block_size=896), [], config, torch.device("cpu"))
+    if ar_control:
+        config.parallel_config.worker_extension_cls = ""
+        assert builder(NS(block_size=896), [], config, torch.device("cpu")).block_size == 896
+        module.AscendFlashAttentionImpl(6, 256, 256**-0.5, num_kv_heads=1)
+        assert scheduler.call_args.args[2] == 896

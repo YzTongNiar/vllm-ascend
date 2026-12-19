@@ -38,6 +38,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.solospec.routing import uses_solospec_fa3_target
 
 
 def _get_window_size(sliding_window: int | None, causal: bool) -> tuple[int, int]:
@@ -201,8 +202,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             speculative = vllm_config.speculative_config
             self.capture_query_len = 1 + (speculative.num_speculative_tokens if speculative else 0)
         self.block_size = kv_cache_spec.block_size
-        spec = getattr(vllm_config, "speculative_config", None)
-        if getattr(spec, "custom_method", None) == "solospec" and (spec.speculator_options or {}).get("use_fa3_target"):
+        if uses_solospec_fa3_target(vllm_config):
             # MRV2 maps manager blocks (e.g. 896) to 128-token physical
             # pages before build(). The draft consumes this same BBND view.
             if _uses_hnd_kv_cache(vllm_config) or self.block_size % 128:
@@ -410,10 +410,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
                 self.sliding_window,
             )
             page_size = config.cache_config.block_size or 128
-            speculative = getattr(config, "speculative_config", None)
-            if getattr(speculative, "custom_method", None) == "solospec" and (speculative.speculator_options or {}).get(
-                "use_fa3_target"
-            ):
+            if uses_solospec_fa3_target(config):
                 page_size = 128
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),

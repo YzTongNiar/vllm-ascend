@@ -46,6 +46,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.solospec.routing import is_onepass_ar_control, uses_solospec_fa3_target
 
 # isort: off
 from vllm_ascend.utils import (
@@ -527,10 +528,7 @@ class NPUPlatform(Platform):
         # The SoloSpec draft runs its own read-only attention. Only the target
         # backbone may opt into the device-tiling FA3 backend here.
         config = get_current_vllm_config_or_none()
-        spec = getattr(config, "speculative_config", None)
-        # MRV2 stores registered out-of-tree names in custom_method. The
-        # inherited built-in method is None for a self-drafter like SoloSpec.
-        if getattr(spec, "custom_method", None) == "solospec" and (spec.speculator_options or {}).get("use_fa3_target"):
+        if uses_solospec_fa3_target(config):
             from vllm.compilation import backends
 
             if backends.model_tag == "backbone":
@@ -2356,15 +2354,17 @@ def _require_solospec_fa3_target(config, backend_key, selector) -> None:
         raise ValueError("SoloSpec use_fa3_target requires an A3 with Qwen FA3 support")
     model = config.model_config
     text = model.hf_text_config
+    ar_control = is_onepass_ar_control(config)
     if (
         "Qwen3_5ForConditionalGeneration" not in (model.hf_config.architectures or ())
         or text.num_attention_heads != 24
         or text.num_key_value_heads != 4
         or selector.head_size != 256
         or config.parallel_config.tensor_parallel_size != 4
-        or config.speculative_config.num_speculative_tokens != 15
     ):
-        raise ValueError("SoloSpec use_fa3_target requires Qwen3_5ForConditionalGeneration (24Q/4KV, D256), TP4, K15")
+        raise ValueError("SoloSpec use_fa3_target requires Qwen3_5ForConditionalGeneration (24Q/4KV, D256), TP4")
+    if not ar_control and getattr(config.speculative_config, "num_speculative_tokens", None) != 15:
+        raise ValueError("SoloSpec use_fa3_target requires K15 for speculative decoding")
     try:
         module = import_module("flash_attn_npu_3")
     except (ImportError, OSError) as exc:
@@ -2385,7 +2385,10 @@ def _require_solospec_fa3_target(config, backend_key, selector) -> None:
         raise ValueError(
             "SoloSpec use_fa3_target requires dense BF16 decoder attention, BF16 KV and fixed verification"
         )
-    logger.info_once("SoloSpec target selected flash_attn_npu_3 (A3 TP4, BF16, D256, K15).")
+    logger.info_once(
+        "SoloSpec target selected flash_attn_npu_3 (A3 TP4, BF16, D256, %s).",
+        "One-Pass AR control" if ar_control else "K15",
+    )
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
