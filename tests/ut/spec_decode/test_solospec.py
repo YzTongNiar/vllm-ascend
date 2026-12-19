@@ -16,7 +16,6 @@
 # This file is a part of the vllm-ascend project.
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -34,6 +33,7 @@ from vllm_ascend.worker.v2.spec_decode.solospec.config import (
 from vllm_ascend.worker.v2.spec_decode.solospec.speculator import (
     AscendSoloSpecSpeculator,
     _extract_conv_history,
+    _masked_prefix,
     _normalize_fia_lse,
     split_bidirectional_attention,
 )
@@ -83,6 +83,9 @@ def test_solospec_config_validation_and_defaults():
     assert opts["use_fused_ops"] is True
     assert opts["use_litetree_chain"] is True
     assert opts["slice_lm_head"] is True
+    assert opts["use_draft_graph"] is False
+    with pytest.raises(ValueError, match="use_draft_graph"):
+        SoloSpecSpeculatorConfig.validate_options({"pair_dir": "/tmp/pair", "use_draft_graph": "0"}, 15)
 
     with pytest.raises(ValueError, match="pair_dir"):
         SoloSpecSpeculatorConfig.validate_options({}, num_speculative_tokens=15)
@@ -107,17 +110,22 @@ def test_solospec_config_validation_and_defaults():
         target_parallel_config="tp_cfg",
     )
     SoloSpecSpeculatorConfig.configure(spec)
+    with pytest.raises(ValueError, match="greedy"):
+        SoloSpecSpeculatorConfig.configure(SimpleNamespace(draft_sample_method="probabilistic"))
+    with pytest.raises(ValueError, match="adaptive"):
+        SoloSpecSpeculatorConfig.configure(SimpleNamespace(enable_adaptive_verification=True))
     assert spec.num_speculative_tokens == DEFAULT_SOLOSPEC_NUM_TOKENS
     assert spec.draft_model_config == "target_cfg"
     assert spec.draft_parallel_config == "tp_cfg"
 
 
 def test_solospec_method_registered():
-    import vllm_ascend.patch.platform.patch_speculative_config  # noqa: F401
     from vllm.v1.worker.gpu.spec_decode.speculator_config import (
         get_custom_speculator_config_class,
         registered_speculative_methods,
     )
+
+    import vllm_ascend.patch.platform.patch_speculative_config  # noqa: F401
 
     assert "solospec" in registered_speculative_methods()
     assert get_custom_speculator_config_class("solospec") is SoloSpecSpeculatorConfig
@@ -308,3 +316,37 @@ def test_speculator_lora_guard_and_readonly_propose():
             gdn_slots=[],
         )
     assert speculator.lora_ctrl["mode"] == "off"
+
+
+def test_graph_prefix_page_boundary_and_reordered_rows():
+    blocks = torch.tensor([[13, -1], [4, 22]], dtype=torch.int32)
+    lengths = torch.tensor([[128], [129]])
+    table, mask = _masked_prefix(lengths, blocks, 32)
+    assert table.tolist() == [[13, 13], [4, 22]]
+    assert mask.shape == (2, 1, 32, 256)
+    assert (~mask).sum(-1).squeeze(1).equal(lengths.expand(2, 32))
+    assert mask[0, 0, :, 128].all() and not mask[1, 0, :, 128].any()
+    assert blocks[0, 1] == -1
+    table, mask = _masked_prefix(torch.tensor([[256], [1]]), torch.tensor([[4, 22], [13, -1]]), 32)
+    assert table.tolist() == [[4, 22], [13, 13]]
+    assert not mask[0].any() and mask[1, :, :, 1:].all()
+
+
+def test_compact_prefix_reads_only_live_interleaved_kv():
+    from vllm_ascend.worker.v2.spec_decode.solospec.kv import compact_prefix
+
+    cache = torch.arange(4 * 2 * 128 * 2).view(4, 2, 128, 1, 2)
+    before = cache.clone()
+    table = torch.tensor([[2, -1], [3, 1], [1, 99]], dtype=torch.int32)
+    lengths = torch.tensor([[1], [129], [256]])
+    k, v, dense = compact_prefix(cache[:, 0], cache[:, 1], table, lengths)
+    assert dense.tolist() == [[0, 1], [2, 3], [4, 5]]
+    for component, packed in enumerate((k, v)):
+        assert torch.equal(packed[0, 0], cache[2, component, 0])
+        assert not packed[0, 1:].any() and not packed[1].any()
+        assert torch.equal(packed[2], cache[3, component])
+        assert torch.equal(packed[3, 0], cache[1, component, 0])
+        assert not packed[3, 1:].any()
+        assert torch.equal(packed[4], cache[1, component])
+        assert not packed[5].any()
+    assert torch.equal(cache, before)

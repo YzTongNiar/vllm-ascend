@@ -46,6 +46,8 @@ from vllm_ascend.worker.v2.spec_decode.solospec.config import (
     MAX_SOLOSPEC_NUM_TOKENS,
     SoloSpecSpeculatorConfig,
 )
+from vllm_ascend.worker.v2.spec_decode.solospec.kv import compact_prefix
+from vllm_ascend.worker.v2.spec_decode.solospec.state import build_gdn_groups, load_gdn_state, resolve_gdn_slots
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
@@ -130,6 +132,7 @@ def split_bidirectional_attention(
     scale: float,
     block_size: int,
     prefix_attn_fn: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    prefix_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-write bidirectional draft attention over committed paged prefix + local draft block.
 
@@ -194,7 +197,7 @@ def split_bidirectional_attention(
             num_key_value_heads=num_kv,
             input_layout="BSND",
             scale=scale,
-            atten_mask=None,
+            atten_mask=prefix_mask,
             sparse_mode=0,
             block_table=bt_nz.contiguous(),
             block_size=block_size,
@@ -231,6 +234,14 @@ def split_bidirectional_attention(
     out_final = out_loc.clone()
     out_final[torch.tensor(nz_indices, dtype=torch.long, device=q.device)] = merged
     return out_final.to(q.dtype)
+
+
+def _masked_prefix(lengths: torch.Tensor, blocks: torch.Tensor, q_len: int):
+    """FIA takes host lengths. Replay with device masks and no stale or PAD block IDs."""
+    columns = torch.arange(256, device=blocks.device)
+    mask = (columns >= lengths)[:, None, None, :].expand(-1, 1, q_len, -1).contiguous()
+    table = torch.where(columns[::128] < lengths, blocks, blocks[:, :1])
+    return table, mask
 
 
 def _extract_fa_kv_cache(attn_module: Any) -> tuple[torch.Tensor, torch.Tensor]:
@@ -318,6 +329,8 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         self.use_litetree_chain: bool = opts["use_litetree_chain"]
         self.slice_lm_head: bool = opts["slice_lm_head"]
 
+        self.use_draft_graph = opts["use_draft_graph"] and not vllm_config.model_config.enforce_eager
+        self._draft_graphs: dict[int, Any] = {}
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.lora_ctrl: dict[str, Any] = {"mode": "off", "slice_start": 0, "slice_end": 0}
@@ -335,8 +348,6 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         self.fa_block_size: int = 128
         self.fa_blocks_per_manager: int = 1
         self.fa_group_id: int | None = None
-        self.mamba_group_id: int | None = None
-        self.gdn_meta_layer_name: str | None = None
         self.attn_groups: list[Any] = []
         self.draft_attn_layer_names: set[str] = set()
 
@@ -356,8 +367,12 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         lm = getattr(target_model, "language_model", target_model)
         self.language_model = lm
         self.layers = list(lm.model.layers)
-        self.fa_indices = [i for i, layer in enumerate(self.layers) if getattr(layer, "layer_type", None) == "full_attention"]
-        self.gdn_indices = [i for i, layer in enumerate(self.layers) if getattr(layer, "layer_type", None) == "linear_attention"]
+        self.fa_indices = [
+            i for i, layer in enumerate(self.layers) if getattr(layer, "layer_type", None) == "full_attention"
+        ]
+        self.gdn_indices = [
+            i for i, layer in enumerate(self.layers) if getattr(layer, "layer_type", None) == "linear_attention"
+        ]
         self.layer_to_gdn = {idx: k for k, idx in enumerate(self.gdn_indices)}
         if not self.fa_indices or not self.gdn_indices:
             raise ValueError(
@@ -399,7 +414,6 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         self.gdn_qkv_size = (la0.key_dim * 2 + la0.value_dim) // self.tp_size
         self.gdn_z_size = la0.value_dim // self.tp_size
         self.gdn_conv_w = int(getattr(la0, "conv_kernel_size", 4))
-        self.gdn_meta_layer_name = getattr(la0, "prefix", None)
 
         self.conv_weights_t = [
             self.layers[idx].linear_attn.conv1d.weight.squeeze(1).T.unsqueeze(0).float().contiguous()
@@ -425,18 +439,20 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         target_attn_groups,
         kernel_block_sizes=None,
     ) -> None:
+        self._draft_graphs.clear()
+        self.fa_group_id = None
+        self.fa_blocks_per_manager = 1
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
         self.block_tables = block_tables
         self.attn_groups = []
 
-        fa_layer_names = {
-            getattr(self.layers[idx].self_attn.attn, "layer_name", "") for idx in self.fa_indices
-        }
-        gdn_layer_names = {
-            getattr(self.layers[idx].linear_attn, "prefix", "") for idx in self.gdn_indices
-        }
-
+        fa_layer_names = {getattr(self.layers[idx].self_attn.attn, "layer_name", "") for idx in self.fa_indices}
+        self._physical_block_size = 0
+        self.gdn_groups = build_gdn_groups(self.layers, self.gdn_indices, kv_cache_config)
+        logger.info(
+            "SoloSpec mapped %d GDN layers to %d cache groups.", len(self.gdn_indices), len(self.gdn_groups.groups)
+        )
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
             names = set(group.layer_names)
             if self.fa_group_id is None and (names & fa_layer_names):
@@ -460,16 +476,9 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                     self.fa_blocks_per_manager = mgr_bs // self.fa_block_size
                 else:
                     self.fa_blocks_per_manager = 1
-            if self.mamba_group_id is None and (names & gdn_layer_names):
-                self.mamba_group_id = gid
-                if not self.gdn_meta_layer_name:
-                    self.gdn_meta_layer_name = next(iter(names & gdn_layer_names))
 
-        if self.fa_group_id is None or self.mamba_group_id is None:
-            raise RuntimeError(
-                f"Failed to resolve KV cache groups for SoloSpec (fa_group_id={self.fa_group_id}, "
-                f"mamba_group_id={self.mamba_group_id})"
-            )
+        if self.fa_group_id is None:
+            raise RuntimeError("Failed to resolve SoloSpec full-attention KV cache group")
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         return
@@ -486,71 +495,6 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                 device=self.device,
             )
         return self._scratch_ssm
-
-    def _resolve_gdn_state_slots(
-        self,
-        attn_metadata: dict[str, Any],
-        active_batch_indices: list[int],
-        active_req_indices: list[int],
-        active_num_sampled: list[int],
-        num_reqs: int,
-    ) -> list[tuple[int, int, int]]:
-        """Resolve ``(conv_slot, conv_offset, ssm_slot)`` for each active request."""
-        gdn_meta = attn_metadata.get(self.gdn_meta_layer_name) if (attn_metadata and self.gdn_meta_layer_name) else None
-        if gdn_meta is None and attn_metadata:
-            for meta in attn_metadata.values():
-                if hasattr(meta, "spec_state_indices_tensor") or hasattr(meta, "non_spec_state_indices_tensor"):
-                    gdn_meta = meta
-                    break
-
-        use_recoverssm = bool(getattr(self.layers[self.gdn_indices[0]].linear_attn, "use_gdn_recoverssm", False))
-        mamba_bt = self.block_tables.block_tables[self.mamba_group_id].gpu
-
-        spec_map: dict[int, int] = {}
-        non_spec_map: dict[int, int] = {}
-        spec_indices_t = getattr(gdn_meta, "spec_state_indices_tensor", None) if gdn_meta is not None else None
-        non_spec_indices_t = getattr(gdn_meta, "non_spec_state_indices_tensor", None) if gdn_meta is not None else None
-        num_spec_decodes = int(getattr(gdn_meta, "num_spec_decodes", 0)) if gdn_meta is not None else 0
-
-        if gdn_meta is not None and num_spec_decodes > 0 and spec_indices_t is not None:
-            if num_spec_decodes == num_reqs or non_spec_indices_t is None:
-                for b_idx in range(num_reqs):
-                    spec_map[b_idx] = b_idx
-            else:
-                spec_seq = getattr(gdn_meta, "spec_sequence_indices", None)
-                non_spec_seq = getattr(gdn_meta, "non_spec_sequence_indices", None)
-                if spec_seq is not None:
-                    for si, b_idx in enumerate(spec_seq[:num_spec_decodes].tolist()):
-                        spec_map[int(b_idx)] = si
-                if non_spec_seq is not None:
-                    for nsi, b_idx in enumerate(non_spec_seq.tolist()):
-                        non_spec_map[int(b_idx)] = nsi
-        elif non_spec_indices_t is not None:
-            for b_idx in range(num_reqs):
-                non_spec_map[b_idx] = b_idx
-
-        slots: list[tuple[int, int, int]] = []
-        for b_idx, req_idx, accepted in zip(active_batch_indices, active_req_indices, active_num_sampled, strict=True):
-            accepted_clamped = max(1, accepted)
-            if b_idx in spec_map and spec_indices_t is not None:
-                si = spec_map[b_idx]
-                row = spec_indices_t[si]
-                conv_slot = int(row[0].item())
-                conv_off = accepted_clamped - 1
-                ssm_col = 0 if use_recoverssm else min(accepted_clamped - 1, row.shape[0] - 1)
-                ssm_slot = int(row[ssm_col].item())
-            elif b_idx in non_spec_map and non_spec_indices_t is not None:
-                nsi = non_spec_map[b_idx]
-                slot = int(non_spec_indices_t[nsi].item())
-                conv_slot, conv_off, ssm_slot = slot, 0, slot
-            else:
-                row = mamba_bt[req_idx]
-                conv_slot = int(row[0].item())
-                conv_off = accepted_clamped - 1
-                ssm_col = 0 if use_recoverssm else min(accepted_clamped - 1, row.shape[0] - 1)
-                ssm_slot = int(row[ssm_col].item())
-            slots.append((conv_slot, conv_off, ssm_slot))
-        return slots
 
     def _project_fa_qkv_gate(
         self,
@@ -582,7 +526,8 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         positions: torch.Tensor,  # [B, Q]
         prefix_lens: list[int],
         fa_block_table: torch.Tensor,  # [B, max_blocks]
-        gdn_slots: list[tuple[int, int, int]],
+        gdn_slots: torch.Tensor,
+        prefix_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run read-only 64-layer draft forward with draft-only LoRA enabled."""
         batch_size, q_len = token_ids.shape
@@ -594,17 +539,15 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         residual = None
 
         scratch_ssm = self._ensure_scratch_ssm(batch_size, q_len)
-        gdn_seq_lens = torch.tensor([0] + [q_len] * batch_size, dtype=torch.int32, device=self.device)
-        init_idx_list: list[int] = []
-        ssm_idx_list: list[int] = []
-        for b in range(batch_size):
-            base = b * (q_len + 1)
-            init_idx_list.extend(range(base, base + q_len))
-            ssm_idx_list.extend(range(base + 1, base + q_len + 1))
-        gdn_init_idx = torch.tensor(init_idx_list, dtype=torch.int32, device=self.device)
-        gdn_ssm_idx = torch.tensor(ssm_idx_list, dtype=torch.int32, device=self.device)
-
+        # This kernel uses [base, len_0, ..., len_B-1], not cumulative offsets.
+        gdn_seq_lens = torch.full((batch_size + 1,), q_len, dtype=torch.int32, device=self.device)
+        gdn_seq_lens[:1].zero_()
+        rows = torch.arange(total_tokens, dtype=torch.int32, device=self.device)
+        gdn_init_idx = rows + rows // q_len
+        gdn_ssm_idx = gdn_init_idx + 1
         use_triton = self.use_fused_ops and self.device.type == "npu"
+        prefix_lengths = positions[:, :1].contiguous()
+        pack_kv = use_triton and min(prefix_lens) > 0 and self.fa_num_kv * self.fa_head_dim == 256
 
         self.lora_ctrl["mode"] = "all"
         try:
@@ -628,21 +571,17 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                     conv_cache = la.kv_cache[0]
                     ssm_cache = la.kv_cache[1]
                     conv_outs: list[torch.Tensor] = []
-                    for b, (conv_slot, conv_off, ssm_slot) in enumerate(gdn_slots):
-                        if 0 <= conv_slot < conv_cache.shape[0]:
-                            hist = _extract_conv_history(
-                                conv_cache, conv_slot, conv_off, self.gdn_conv_w, self.gdn_qkv_size
-                            )
-                        else:
-                            hist = torch.zeros(
-                                (self.gdn_conv_w - 1, self.gdn_qkv_size),
-                                dtype=mixed_qkv.dtype,
-                                device=self.device,
-                            )
-                        if 0 <= ssm_slot < ssm_cache.shape[0]:
-                            scratch_ssm[b * (q_len + 1)].copy_(ssm_cache[ssm_slot].float())
-                        else:
-                            scratch_ssm[b * (q_len + 1)].zero_()
+                    histories = load_gdn_state(
+                        conv_cache,
+                        ssm_cache,
+                        scratch_ssm,
+                        gdn_slots[self.gdn_groups.layer_groups[gi]],
+                        q_len,
+                        self.gdn_conv_w,
+                        self.gdn_qkv_size,
+                    )
+                    for b in range(batch_size):
+                        hist = histories[b]
                         x_b = mixed_qkv[b * q_len : (b + 1) * q_len]
                         if use_triton:
                             conv_outs.append(
@@ -653,9 +592,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                         else:
                             src = torch.cat([hist, x_b], dim=0)
                             win = F.embedding(self._chain_conv_taps_i64, src)
-                            conv_outs.append(
-                                F.silu((win.float() * self.conv_weights_t[gi]).sum(dim=1)).to(x_b.dtype)
-                            )
+                            conv_outs.append(F.silu((win.float() * self.conv_weights_t[gi]).sum(dim=1)).to(x_b.dtype))
                     mixed_qkv_conv = conv_outs[0] if batch_size == 1 else torch.cat(conv_outs, dim=0)
 
                     if use_triton:
@@ -711,16 +648,25 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                     q_t, k_t, v_t, gate = self._project_fa_qkv_gate(sa, hidden_states, flat_pos)
                     k_cache, v_cache = _extract_fa_kv_cache(sa.attn)
                     fa_bs = int(k_cache.shape[1]) if k_cache.ndim >= 2 else self.fa_block_size
+                    table = fa_block_table
+                    # Hybrid pages interleave K/V. Passing a whole strided arena to FIA can
+                    # allocate GiB-sized contiguous temporaries even for a one-page request.
+                    if pack_kv and fa_bs == 128:
+                        cols = (max(prefix_lens) + fa_bs - 1) // fa_bs
+                        if cols > table.shape[1]:
+                            raise ValueError("SoloSpec prefix exceeds the available full-attention block table")
+                        k_cache, v_cache, table = compact_prefix(k_cache, v_cache, table[:, :cols], prefix_lengths)
                     attn_out = split_bidirectional_attention(
                         q_t.view(batch_size, q_len, self.fa_num_q, self.fa_head_dim),
                         k_t.view(batch_size, q_len, self.fa_num_kv, self.fa_head_dim),
                         v_t.view(batch_size, q_len, self.fa_num_kv, self.fa_head_dim),
                         k_cache,
                         v_cache,
-                        fa_block_table,
+                        table,
                         prefix_lens,
                         self.fa_scale,
                         fa_bs,
+                        prefix_mask=prefix_mask,
                     ).reshape(total_tokens, self.fa_num_q * self.fa_head_dim)
                     if gate is not None:
                         attn_out = attn_out * torch.sigmoid(gate)
@@ -800,6 +746,41 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                 out[b] = logits_b[:num_steps].argmax(dim=-1)
         return out
 
+    def _graph_propose(self, tokens, positions, blocks, slots):
+        """Capture once per batch. Only the scratch pages and graph outputs are writable."""
+        batch = tokens.shape[0]
+        inputs = tokens, positions, blocks, slots
+        if batch not in self._draft_graphs:
+            buffers = tuple(x.contiguous().clone() for x in inputs)
+            stream = torch.npu.Stream()
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                for _ in range(2):
+                    expected = self._graph_body(*buffers)
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                output = self._graph_body(*buffers)
+            # Keep this exact scratch allocation alive even if a larger batch
+            # subsequently replaces the eager scratch arena.
+            graph.replay()
+            if not torch.equal(output, expected):
+                raise RuntimeError("SoloSpec draft graph differs from same-shape eager chain")
+            self._draft_graphs[batch] = graph, buffers, output, self._scratch_ssm, stream
+            logger.info("SoloSpec draft ACLGraph replay verified B=%d Q=32 prefix_bucket=256", batch)
+            return output
+        graph, buffers, output, _, _ = self._draft_graphs[batch]
+        for dst, src in zip(buffers, inputs, strict=True):
+            dst.copy_(src)
+        graph.replay()
+        return output
+
+    def _graph_body(self, tokens, positions, blocks, slots):
+        batch, q_len = tokens.shape
+        table, mask = _masked_prefix(positions[:, :1], blocks, q_len)
+        hidden, logits = self._run_draft_forward(tokens, positions, [256] * batch, table, slots, mask)
+        return self._select_draft_tokens(hidden, logits, tokens[:, 0], self.num_speculative_steps)
+
     @torch.inference_mode()
     def propose(
         self,
@@ -829,22 +810,22 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         if dummy_run or is_profile or num_reqs == 0 or num_steps <= 0:
             return draft_out
 
-        idx_mapping_list = input_batch.idx_mapping[:num_reqs].tolist()
-        num_sampled_list = num_sampled[:num_reqs].tolist()
-        active_batch_indices: list[int] = []
-        active_req_indices: list[int] = []
-        active_num_sampled: list[int] = []
-        for b_idx, (req_idx, sampled) in enumerate(zip(idx_mapping_list, num_sampled_list, strict=True)):
-            if req_idx >= 0 and sampled > 0:
-                active_batch_indices.append(int(b_idx))
-                active_req_indices.append(int(req_idx))
-                active_num_sampled.append(int(sampled))
-
+        mapping = input_batch.idx_mapping[:num_reqs].long()
+        counts = num_sampled[:num_reqs]
+        # One compact host read for the dynamic batch and FIA's list-valued lengths.
+        valid = (mapping >= 0) & (counts > 0)
+        if self.device.type == "cpu" and not valid.any():
+            return draft_out
+        lengths = self.req_states.num_computed_tokens.gpu.index_select(0, mapping.clamp_min(0))
+        lengths_host = torch.where(valid, lengths, -1).tolist()
+        active_batch_indices = [i for i, length in enumerate(lengths_host) if length >= 0]
         if not active_batch_indices:
             return draft_out
-
-        req_idx_t = torch.tensor(active_req_indices, dtype=torch.long, device=self.device)
-        prefix_lens = [int(x) for x in self.req_states.num_computed_tokens.gpu.index_select(0, req_idx_t).tolist()]
+        prefix_lens = [int(lengths_host[i]) for i in active_batch_indices]
+        active_b_t = torch.arange(num_reqs, device=self.device)
+        if len(active_batch_indices) != num_reqs:
+            active_b_t = torch.tensor(active_batch_indices, dtype=torch.long, device=self.device)
+        req_idx_t = mapping.index_select(0, active_b_t)
         last_sampled_flat = last_sampled.reshape(-1)
         anchors = last_sampled_flat.index_select(0, req_idx_t).to(torch.int64)
 
@@ -854,37 +835,47 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         token_ids[:, 0] = anchors
 
         pos_offsets = torch.arange(q_len, dtype=torch.int64, device=self.device)
-        prefix_t = torch.tensor(prefix_lens, dtype=torch.int64, device=self.device).unsqueeze(1)
+        prefix_t = lengths.index_select(0, active_b_t).long().unsqueeze(1)
         positions = prefix_t + pos_offsets.unsqueeze(0)
 
         fa_meta = attn_metadata.get(self.fa_layer_name) if (attn_metadata and self.fa_layer_name) else None
         meta_bt = getattr(fa_meta, "block_tables", None) if fa_meta is not None else None
         if meta_bt is not None and meta_bt.shape[0] >= num_reqs:
-            active_b_t_bt = torch.tensor(active_batch_indices, dtype=torch.long, device=self.device)
-            fa_bt = meta_bt.index_select(0, active_b_t_bt).to(torch.int32)
+            fa_bt = meta_bt.index_select(0, active_b_t).to(torch.int32)
         else:
             fa_bt = self.block_tables.block_tables[self.fa_group_id].gpu.index_select(0, req_idx_t)
             if self.fa_blocks_per_manager > 1:
                 factor = self.fa_blocks_per_manager
                 offs = torch.arange(factor, dtype=fa_bt.dtype, device=fa_bt.device)
                 fa_bt = (fa_bt.unsqueeze(-1) * factor + offs).reshape(fa_bt.shape[0], -1)
-        gdn_slots = self._resolve_gdn_state_slots(
+        gdn_slots = resolve_gdn_slots(
+            self.gdn_groups,
             attn_metadata,
-            active_batch_indices,
-            active_req_indices,
-            active_num_sampled,
-            num_reqs,
+            self.block_tables,
+            active_b_t,
+            req_idx_t,
+            counts,
         )
 
-        mask_hidden, mask_logits = self._run_draft_forward(
-            token_ids=token_ids,
-            positions=positions,
-            prefix_lens=prefix_lens,
-            fa_block_table=fa_bt,
-            gdn_slots=gdn_slots,
-        )
-        selected = self._select_draft_tokens(mask_hidden, mask_logits, anchors, num_steps=num_steps)
+        if self.use_draft_graph and not self._physical_block_size:
+            cache, _ = _extract_fa_kv_cache(self.layers[self.fa_indices[0]].self_attn.attn)
+            self._physical_block_size = cache.shape[1]
+        if (
+            self.use_draft_graph
+            and self.device.type == "npu"
+            and batch_size <= 2
+            and self.tp_size == 4
+            and q_len == 32
+            and num_steps == self.num_speculative_steps
+            and min(prefix_lens) > 0
+            and max(prefix_lens) <= 256
+            and fa_bt.shape[1] >= 2
+            and self._physical_block_size == 128
+        ):
+            selected = self._graph_propose(token_ids, positions, fa_bt[:, :2], gdn_slots)
+        else:
+            hidden, logits = self._run_draft_forward(token_ids, positions, prefix_lens, fa_bt, gdn_slots)
+            selected = self._select_draft_tokens(hidden, logits, anchors, num_steps=num_steps)
 
-        active_b_t = torch.tensor(active_batch_indices, dtype=torch.long, device=self.device)
-        draft_out[active_b_t, :num_steps] = selected
+        draft_out[:, :num_steps].index_copy_(0, active_b_t, selected.to(draft_out.dtype))
         return draft_out

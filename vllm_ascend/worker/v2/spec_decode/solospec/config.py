@@ -45,6 +45,7 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
       - ``use_litetree_chain`` (bool, default True): Score and select the draft
         chain with ``AscendLiteTreeScorer``; falls back to diffusion argmax when
         False.
+      - use_draft_graph (bool, default False): Capture short B1/B2 proposals on A3.
       - ``slice_lm_head`` (bool, default True): Project LM head only on the mask
         rows during drafting.
     """
@@ -63,6 +64,7 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
             "use_fused_ops",
             "use_litetree_chain",
             "slice_lm_head",
+            "use_draft_graph",
         }
     )
 
@@ -75,9 +77,7 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         opts = dict(options or {})
         unknown = set(opts) - cls.OPTIONS
         if unknown:
-            raise ValueError(
-                f"Unknown solospec speculator_options {sorted(unknown)}; supported: {sorted(cls.OPTIONS)}"
-            )
+            raise ValueError(f"Unknown solospec speculator_options {sorted(unknown)}; supported: {sorted(cls.OPTIONS)}")
         pair_dir = opts.get("pair_dir")
         if not isinstance(pair_dir, str) or not pair_dir.strip():
             raise ValueError("solospec requires speculator_options['pair_dir'] to be a non-empty path string")
@@ -95,7 +95,7 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
                 f"solospec draft_block_size must be in [{num_speculative_tokens + 1}, "
                 f"{MAX_SOLOSPEC_NUM_TOKENS + 1}], got {draft_block_size!r}"
             )
-        for flag in ("use_fused_ops", "use_litetree_chain", "slice_lm_head"):
+        for flag in ("use_fused_ops", "use_litetree_chain", "slice_lm_head", "use_draft_graph"):
             if flag in opts and not isinstance(opts[flag], bool):
                 raise ValueError(f"solospec {flag} must be a bool, got {opts[flag]!r}")
         return {
@@ -104,11 +104,16 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
             "draft_block_size": draft_block_size,
             "use_fused_ops": opts.get("use_fused_ops", True),
             "use_litetree_chain": opts.get("use_litetree_chain", True),
+            "use_draft_graph": opts.get("use_draft_graph", False),
             "slice_lm_head": opts.get("slice_lm_head", True),
         }
 
     @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:
+        if getattr(spec, "draft_sample_method", "greedy") != "greedy":
+            raise ValueError("SoloSpec supports greedy drafts only, without proposal logits")
+        if getattr(spec, "enable_adaptive_verification", False):
+            raise ValueError("SoloSpec does not expose confidences for adaptive verification")
         super().configure(spec)
         if spec.num_speculative_tokens is None:
             spec.num_speculative_tokens = DEFAULT_SOLOSPEC_NUM_TOKENS
