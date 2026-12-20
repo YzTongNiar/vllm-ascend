@@ -72,14 +72,10 @@ def common_config(header):
         )
     else:
         spec = engine.pop("speculative_config")
-        check_values(
-            spec,
-            {
-                "method": method,
-                "num_speculative_tokens": 15 if method == "solospec" else 7,
-            },
-            "draft",
-        )
+        check_values(spec, {"method": method}, "draft")
+        widths = (7, 15) if method == "solospec" else (7,)
+        width = spec["num_speculative_tokens"]
+        require(type(width) is int and width in widths, f"unsupported {method} verification width")
         if method == "solospec":
             opts = spec["speculator_options"]
             check_values(
@@ -261,6 +257,7 @@ def combine(shards):
         replays = tuple(sum(s["replays"][i] for s in shards) for i in range(2))
     return {
         "method": first["method"],
+        "width": first["engine"].get("speculative_config", {}).get("num_speculative_tokens"),
         "config": {**first["config"], "count": len(rows)},
         "rows": rows,
         "answers": [a for s in shards for a in s["answers"]],
@@ -278,6 +275,18 @@ def combine(shards):
     }
 
 
+def label(run):
+    return f"{run['method']} K{run['width']}" if run["width"] else run["method"]
+
+
+def require_identical(runs):
+    """Check complete greedy sequences, including early stops and length caps."""
+    require(len(runs) > 1, "token comparison requires at least one run alongside AR")
+    for run in runs[1:]:
+        for ref, row in zip(runs[0]["rows"], run["rows"], strict=True):
+            require(row["tokens"] == ref["tokens"], f"{label(run)} differs from AR on question {ref['index']}")
+
+
 def markdown(runs):
     ar = runs[0]
     n, cfg = ar["completed"], ar["config"]
@@ -291,7 +300,7 @@ def markdown(runs):
             ratio = sum(a["elapsed"] for a, _ in same) / sum(b["elapsed"] for _, b in same)
             matched = f"{ratio:.3f}×"
         print(
-            f"| {run['method']} | {run['seconds']:.3f} | {ar['seconds'] / run['seconds']:.3f}× | "
+            f"| {label(run)} | {run['seconds']:.3f} | {ar['seconds'] / run['seconds']:.3f}× | "
             f"{run['median']:.3f} | {run['p95']:.3f} | {run['tokens']} | {run['tokens_per_s']:.2f} | "
             f"{len(same)}/{n} | {matched} |"
         )
@@ -302,7 +311,7 @@ def markdown(runs):
         metrics = run["metrics"]
         extra = f"{metrics['draft_acceptance_rate']:.2%} | {metrics['tau']:.3f}" if metrics else "— | —"
         print(
-            f"| {run['method']} | {run['correct']}/{n} ({run['correct'] / n:.2%}) | "
+            f"| {label(run)} | {run['correct']}/{n} ({run['correct'] / n:.2%}) | "
             f"{run['parsed']}/{n} | {run['truncated']}/{n} | {same}/{n} | {extra} |"
         )
     print(
@@ -321,6 +330,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--full", action="store_true", help="Require all 1,319 test questions and exit files")
+    parser.add_argument("--require-identical", action="store_true", help="Fail on any output token mismatch with AR")
     parser.add_argument(
         "results",
         type=Path,
@@ -352,6 +362,8 @@ def main():
         runs = [combine(column) for column in zip(*groups, strict=True)]
         if args.full:
             require(runs[0]["config"]["start"] == 0 and runs[0]["completed"] == len(data), "incomplete test split")
+        if args.require_identical:
+            require_identical(runs)
     except (
         OSError,
         KeyError,

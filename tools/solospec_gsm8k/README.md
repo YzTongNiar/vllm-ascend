@@ -8,6 +8,14 @@ excluded. The other methods use linear K7 verification with the opt-in
 `additional_config.qwen_spec_fa3` setting. Ineligible configurations raise an
 error. The setting is off by default.
 
+This benchmark defaults to SoloSpec K7 with a 32-row draft and eight target
+verification rows (anchor plus seven proposals). For the original performance
+configuration, pass `--solospec-k 15` only on the SoloSpec invocation. That
+configuration produced different greedy token sequences from AR on 310 of
+1,319 questions in the original evaluation. The serving default is unchanged.
+Use separate output directories for each width. The comparison rejects
+changes to the verification width between shards.
+
 Set `MODEL_ROOT` to the directory containing `weight/Qwen3.8-27B`,
 `Qwen3.8-27B-SoloSpec`, `Qwen3.8-27B-DSpark` and `Qwen3.8-27B-DFlash2`.
 Use trusted local weights. Set `DATA` to the official OpenAI GSM8K main
@@ -28,7 +36,7 @@ for m in ar solospec dspark dflash; do
     echo "$status" >"run/$m.exit"
     test "$status" = 0
 done
-python "$tools/compare_solospec_gsm8k.py" --data "$DATA" run/{ar,solospec,dspark,dflash}.jsonl
+python "$tools/compare_solospec_gsm8k.py" --data "$DATA" --require-identical run/{ar,solospec,dspark,dflash}.jsonl
 ```
 
 For a full evaluation, set `--count 1319` or partition the test split using
@@ -36,6 +44,8 @@ For a full evaluation, set `--count 1319` or partition the test split using
 Pass each range in order, AR first followed by the same ordered methods.
 Add `--full` to require zero exit codes and exact coverage. The report pools
 request times, output counts and raw speculation counters across ranges.
+The independent `--require-identical` check fails on the first question
+whose output token IDs differ from AR. Omit it when auditing divergences.
 
 The target uses FULL_DECODE_ONLY. Each measured B1 call includes tokenization,
 prefill, greedy generation and output decoding. The chat template, engine

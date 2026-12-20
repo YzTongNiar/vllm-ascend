@@ -77,7 +77,9 @@ def target(monkeypatch):
 
 
 @pytest.mark.parametrize("draft", [False, True])
-def test_independent_fa3_routes(target, monkeypatch, draft):
+@pytest.mark.parametrize("num_spec", [7, 15])
+def test_independent_fa3_routes(target, monkeypatch, draft, num_spec):
+    target.config.speculative_config.num_speculative_tokens = num_spec
     opts = target.config.speculative_config.speculator_options
     opts["use_fa3"] = draft
     assert target.select() == FA3
@@ -86,6 +88,13 @@ def test_independent_fa3_routes(target, monkeypatch, draft):
     monkeypatch.setattr(backends, "model_tag", "backbone")
     del opts["use_fa3_target"]
     assert target.select() == FIA
+
+
+@pytest.mark.parametrize("num_spec", [6, 8, 14, 16, "7", 7.0])
+def test_unsupported_solospec_width(target, num_spec):
+    target.config.speculative_config.num_speculative_tokens = num_spec
+    with pytest.raises(ValueError, match="K15 and Two-Pass K7"):
+        target.select()
 
 
 def test_only_explicit_onepass_ar_backbone_uses_fa3(target, monkeypatch):
@@ -150,17 +159,19 @@ def test_no_implicit_fallback_when_fa3_is_missing(target, monkeypatch):
         target.select()
 
 
-@pytest.mark.parametrize("ar_control", [False, True])
-def test_target_physical_pages_and_layout(target, monkeypatch, ar_control):
+@pytest.mark.parametrize("num_spec", [None, 7, 15])
+def test_target_physical_pages_and_layout(target, monkeypatch, num_spec):
     # Load the real builder with stub operator entrypoints even on CPU workers.
     monkeypatch.setitem(sys.modules, "flash_attn_npu_3", target.ops)
     spec = util.find_spec("vllm_ascend.attention.flash_attention_v3")
     module = util.module_from_spec(spec)
     spec.loader.exec_module(module)
     config = target.config
-    if ar_control:
+    if num_spec is None:
         config.speculative_config = None
         config.parallel_config.worker_extension_cls = ONEPASS_WORKER_EXTENSION
+    else:
+        config.speculative_config.num_speculative_tokens = num_spec
     cache = config.cache_config
     cache.kv_cache_layout = "LBNHC"
     cache.get_resolved_kv_cache_layout = lambda: NS(name=cache.kv_cache_layout)
@@ -168,7 +179,7 @@ def test_target_physical_pages_and_layout(target, monkeypatch, ar_control):
     for manager_size in (896, 128):
         obj = builder(NS(block_size=manager_size), [], config, torch.device("cpu"))
         assert obj.block_size == 128
-        assert obj.capture_query_len == (1 if ar_control else 16)
+        assert obj.capture_query_len == 1 + (num_spec or 0)
     # Warmup must register the same physical size that the builder uses,
     # even before the worker resolves its cache layout.
     scheduler = Mock()
@@ -181,7 +192,7 @@ def test_target_physical_pages_and_layout(target, monkeypatch, ar_control):
     cache.kv_cache_layout = "LBHNC"
     with pytest.raises(ValueError, match="BBND"):
         builder(NS(block_size=896), [], config, torch.device("cpu"))
-    if ar_control:
+    if num_spec is None:
         config.parallel_config.worker_extension_cls = ""
         assert builder(NS(block_size=896), [], config, torch.device("cpu")).block_size == 896
         module.AscendFlashAttentionImpl(6, 256, 256**-0.5, num_kv_heads=1)

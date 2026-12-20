@@ -46,7 +46,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
-from vllm_ascend.solospec.routing import is_onepass_ar_control, uses_solospec_fa3_target
+from vllm_ascend.solospec.routing import ONEPASS_WORKER_EXTENSION, is_onepass_ar_control, uses_solospec_fa3_target
 
 # isort: off
 from vllm_ascend.utils import (
@@ -2367,8 +2367,11 @@ def _require_solospec_fa3_target(config, backend_key, selector) -> None:
         or config.parallel_config.tensor_parallel_size != 4
     ):
         raise ValueError("SoloSpec use_fa3_target requires Qwen3_5ForConditionalGeneration (24Q/4KV, D256), TP4")
-    if not ar_control and getattr(config.speculative_config, "num_speculative_tokens", None) != 15:
-        raise ValueError("SoloSpec use_fa3_target requires K15 for speculative decoding")
+    num_spec = getattr(config.speculative_config, "num_speculative_tokens", None)
+    if not ar_control:
+        onepass_worker = getattr(config.parallel_config, "worker_extension_cls", None) == ONEPASS_WORKER_EXTENSION
+        if not isinstance(num_spec, int) or num_spec not in (7, 15) or (onepass_worker and num_spec != 15):
+            raise ValueError("SoloSpec use_fa3_target supports K15 and Two-Pass K7 only")
     try:
         module = import_module("flash_attn_npu_3")
     except (ImportError, OSError) as exc:
@@ -2391,7 +2394,7 @@ def _require_solospec_fa3_target(config, backend_key, selector) -> None:
         )
     logger.info_once(
         "SoloSpec target selected flash_attn_npu_3 (A3 TP4, BF16, D256, %s).",
-        "One-Pass AR control" if ar_control else "K15",
+        "One-Pass AR control" if ar_control else f"K{num_spec}",
     )
 
 

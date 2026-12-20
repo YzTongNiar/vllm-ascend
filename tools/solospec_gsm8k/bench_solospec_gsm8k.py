@@ -14,7 +14,9 @@ from solospec_metrics import acceptance, llm_snapshot
 METHODS = ("ar", "solospec", "dspark", "dflash")
 
 
-def configuration(method, root):
+def configuration(method, root, *, solospec_k=None):
+    if solospec_k is not None and (method != "solospec" or type(solospec_k) is not int or solospec_k not in (7, 15)):
+        raise ValueError("--solospec-k requires --method solospec and a width of 7 or 15")
     if method == "ar":
         # Only select target FA3. Neither synthetic RPC is called.
         from vllm_ascend.solospec.routing import ONEPASS_WORKER_EXTENSION
@@ -23,7 +25,7 @@ def configuration(method, root):
     if method == "solospec":
         spec = {
             "method": method,
-            "num_speculative_tokens": 15,
+            "num_speculative_tokens": 7 if solospec_k is None else solospec_k,
             "speculator_options": {
                 "pair_dir": str(root / "Qwen3.8-27B-SoloSpec"),
                 "draft_block_size": 32,
@@ -53,7 +55,7 @@ def run(args):
     from vllm import LLM, SamplingParams
 
     root = args.model_root.resolve(strict=True)
-    opts = configuration(args.method, root)
+    opts = configuration(args.method, root, solospec_k=args.solospec_k)
     cfg = dict(
         model=str(root / "weight/Qwen3.8-27B"),
         tensor_parallel_size=4,
@@ -182,10 +184,14 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--method", choices=METHODS, required=True)
+    p.add_argument("--solospec-k", type=int, choices=(7, 15), help="Two-Pass draft tokens per step (default 7)")
     p.add_argument("--model-root", type=Path, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--count", type=int, default=32)
     p.add_argument("--limit", type=int, default=512)
-    run(p.parse_args())
+    args = p.parse_args()
+    if args.solospec_k is not None and args.method != "solospec":
+        p.error("--solospec-k requires --method solospec")
+    run(args)
