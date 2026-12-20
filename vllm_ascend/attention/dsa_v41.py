@@ -745,7 +745,7 @@ class AscendDSAV41Impl:
         return output
 
     @staticmethod
-    def _stage_tree_plane(plan, workspace, name, metadata, cache, values, ratio):
+    def _stage_tree_plane(plan, workspace, name, metadata, cache, values, ratio, *, populate=None):
         """Bind dense private rows to the existing freeze/commit descriptor ABI."""
         from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
 
@@ -764,7 +764,10 @@ class AscendDSAV41Impl:
         if key not in planes:
             shape = (plan["n"], *cache.shape[2:])
             rows = workspace.buffers.acquire("v41_nodes", shape, cache.dtype, cache.device)
-            rows.copy_(values.view(shape))
+            if populate is None:
+                rows.copy_(values.view(shape))
+            else:
+                populate(rows)
             chain_pack.register_tree_cache_commit(
                 cache,
                 rows,
@@ -911,9 +914,43 @@ class AscendDSAV41Impl:
         if not plan["hidden_slice_ok"]:
             hidden = hidden.index_select(0, plan["hidden_ids"])
         cos, sin = metadata.rope(attn.rotary_emb.layername, plan["n"])
-        q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
-        swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
-        swa_nodes = self._stage_tree_plane(plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0)
+        from vllm_ascend import envs
+
+        o3 = envs.VLLM_ASCEND_TREE_O3_OPT
+        if o3 and hidden.device.type == "npu" and hidden.dtype == torch.bfloat16 and (
+            plan["n_req"] == 1 and plan["n"] in (16, 24)
+            and attn.nope_head_dim == 448 and attn.head_dim == 512
+        ):
+            from vllm_ascend.ops.triton.spec_decode.tree.o3 import can_fuse, joint
+
+            # Defer only the two forward rotations. Preserve projection dtypes.
+            qr = attn.q_norm(attn.wq_a(hidden))
+            q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+            kv = attn.kv_norm(attn.wkv(hidden)).view(-1, 1, attn.head_dim)
+            swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+            rotated = False
+
+            def populate(rows):
+                nonlocal rotated
+                if can_fuse(q, kv, cos, sin, rows):
+                    joint(q, kv, cos, sin, rows)
+                else:
+                    self._apply_rotary(attn, q, cos, sin)
+                    self._apply_rotary(attn, kv, cos, sin)
+                    rows.copy_(kv.view(rows.shape))
+                rotated = True
+
+            swa_nodes = self._stage_tree_plane(
+                plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0, populate=populate
+            )
+            if not rotated:
+                # An aliased plane already owns its staged KV. Only Q is consumed.
+                self._apply_rotary(attn, q, cos, sin)
+            q = q.to(hidden.dtype)
+        else:
+            q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
+            swa = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+            swa_nodes = self._stage_tree_plane(plan, workspace, self.swa_prefix, metadata.swa, swa, kv, 0)
         if (
             os.getenv("VLLM_TREE_1PASS_MLA", "1") != "0"
             and q.device.type == "npu"
@@ -922,7 +959,6 @@ class AscendDSAV41Impl:
             and plan["n_req"] == 1
             and 0 < plan["n"] <= 128
         ):
-            from vllm_ascend import envs
             from vllm_ascend.ops.triton.spec_decode.tree.o1_private import build_o1_inputs
 
             has_long = self.role.has_long_context
@@ -967,6 +1003,7 @@ class AscendDSAV41Impl:
                 swa_nodes,
                 short_long=short_long,
                 enabled=envs.VLLM_ASCEND_TREE_O1_PRIVATE,
+                o3=o3,
                 compact_swa=envs.VLLM_ASCEND_TREE_O2_SWA,
                 has_long_context=has_long,
                 index_source_id=source_id,

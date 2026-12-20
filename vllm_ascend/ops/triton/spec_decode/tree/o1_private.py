@@ -46,7 +46,7 @@ def _init(plan, workspace, q, cmp_block):
 
 
 def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
-                    enabled=False, compact_swa=False, cmp_block=128, short_long, has_long_context,
+                    enabled=False, compact_swa=False, o3=False, cmp_block=128, short_long, has_long_context,
                     index_source_id=None, ratio=None, long_table=None, long_history=None,
                     long_nodes=None, long_slots=None, long_len=None):
     """Caller owns one fresh query_metadata per eager forward or graph capture.
@@ -81,19 +81,38 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
             state["swa_only"] = b4._inputs(plan, q, pages[:2], table, idx, lengths)
         p0.gather_tree_swa_shared_triton(plan, swa_table, swa_history, swa_nodes, pages[:2])
         return state["swa_only"]
-    p0.gather_tree_rows_fast(plan, state["sw"], 1, swa_table, swa_history, swa_nodes, pages[:n])
+    fast_swa = False
+    if o3:
+        from .o3 import try_swa
+        fast_swa = try_swa(plan, state["sw"], swa_table, swa_history, swa_nodes, pages[:n])
+    if not fast_swa:
+        p0.gather_tree_rows_fast(plan, state["sw"], 1, swa_table, swa_history, swa_nodes, pages[:n])
     if index_source_id is not None:
         if ratio not in (1, 2) or long_slots.shape != (n, 1, 512) or long_len.shape != (n, 1):
             raise ValueError("Expected B4 C1/C2 selected slots and lengths")
         p0.gather_tree_rows_fast(plan, long_slots, ratio, long_table, long_history, long_nodes, pages[n:])
         used = long_len.reshape(n)
+        # QLI can supply padding. A capture-time comparison cannot certify replay.
+        cache = None
+        if o3 and not torch.npu.is_current_stream_capturing():
+            cache = state.setdefault("o3_schedules", {})
+            key = (ratio, cmp_block)
+            hit = cache.get(key)
+            if hit is not None and torch.equal(used, hit["seqused_cmp_kv"]):
+                state["active"] = hit
+                return hit
         sparse = torch.where(state["ranks"] < used[:, None, None], state["ranks"], -1)
         common = dict(cu_seqlens_q=plan["query_cu"], seqused_ori_kv=state["used"],
                       seqused_cmp_kv=used, cmp_ratio=ratio, ori_mask_mode=4,
                       cmp_mask_mode=3, ori_win_left=127, ori_win_right=0,
                       layout_q="TND", layout_kv="PA_BBND")
         if ratio == 2:
-            common["cmp_residual_kv"] = (plan["start"] + plan["depths"].int() + 1) % 2
+            if o3 and "o3_residual" in state:
+                common["cmp_residual_kv"] = state["o3_residual"]
+            else:
+                common["cmp_residual_kv"] = (plan["start"] + plan["depths"].int() + 1) % 2
+                if o3:
+                    state["o3_residual"] = common["cmp_residual_kv"]
         metadata = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
             8, 1, 512, batch_size=n, max_seqlen_q=1, max_seqlen_ori_kv=128,
             max_seqlen_cmp_kv=512, ori_topk=0, cmp_topk=512,
@@ -102,6 +121,8 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
                                cmp_kv=pages[n:].view(-1, cmp_block, 1, 512),
                                cmp_block_table=state["ct"], cmp_sparse_indices=sparse,
                                metadata=metadata, topk_value_mode=1, return_softmax_lse=False, **common)
+        if cache is not None:
+            cache[key] = state["active"]
     if "active" not in state:
         raise RuntimeError("Long consumer before source")
     return state["active"]
