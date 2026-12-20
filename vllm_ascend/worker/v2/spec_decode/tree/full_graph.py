@@ -507,4 +507,11 @@ class TreeFullGraphManager:
                 self.runner, desc, capacity, layout, pool=self.pool, stream=self.stream, stats=self.stats
             )
             self.graphs[key] = target
+            if envs.VLLM_ASCEND_TREE_TELEMETRY:
+                rank = getattr(self.runner, "rank", None)
+                msg = (
+                    f"[tree_full_graph] captured target key=(capacity={capacity}, o1={o1}, "
+                    f"o2={key[4]}, n={desc.num_tokens}, qsl={key[1]}, rank={rank})"
+                )
+                logger.info("%s", msg)
         return target.replay(layout)
