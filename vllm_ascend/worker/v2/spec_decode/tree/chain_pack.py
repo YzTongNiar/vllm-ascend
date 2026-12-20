@@ -229,14 +229,17 @@ def _build_plan(num_tokens: int, device) -> dict | None:
     ):
         raise RuntimeError("Invalid host tree query boundaries/capacity")
     req_index = [req for req in range(n_req) for _ in range(qsl[req], qsl[req + 1])]
+    # record_nodes needs host prefixes even when graph inputs stay on device.
+    device_only = "graph_prefixes" in layout and "o6_private_safe" in layout
     prefix_of = [prefixes[req] for req in req_index]
     n = len(req_index)
     host_buffers = []
-    req_ids, host_qsl, start = _upload_metadata(
+    prefix_fields = () if device_only else ((prefixes, torch.int32, (n_req,)),)
+    req_ids, host_qsl, *host_start = _upload_metadata(
         device,
         (req_index, torch.long, (n,)),
         (qsl, torch.int32, (n_req + 1,)),
-        (prefixes, torch.int32, (n_req,)),
+        *prefix_fields,
         host_buffers=host_buffers,
     )
     tokens = torch.arange(n, dtype=torch.long, device=device)
@@ -250,7 +253,7 @@ def _build_plan(num_tokens: int, device) -> dict | None:
     )
     lens = (depths + 1).to(torch.int32)
     # FULL tree graphs read the current device prefixes on every replay.
-    prefix_lens = layout.get("graph_prefixes", start)
+    prefix_lens = layout["graph_prefixes"] if "graph_prefixes" in layout else host_start[0]
     start = prefix_lens.index_select(0, req_ids)
     _PLAN = {
         "n": n,
@@ -279,6 +282,8 @@ def _build_plan(num_tokens: int, device) -> dict | None:
         "c2_rings": {},
         "committed": False,
     }
+    if device_only:
+        _PLAN["o6_private_safe"] = layout["o6_private_safe"]
     layout["plan"] = _PLAN
     return _PLAN
 

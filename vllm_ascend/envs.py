@@ -32,6 +32,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_TREE_TELEMETRY": lambda: os.getenv("VLLM_ASCEND_TREE_TELEMETRY", "0") == "1",
     "VLLM_ASCEND_TREE_O3_OPT": lambda: os.getenv("VLLM_ASCEND_TREE_O3_OPT", "0") == "1",
     "VLLM_ASCEND_TREE_O4_BARRIER": lambda: os.getenv("VLLM_ASCEND_TREE_O4_BARRIER", "0") == "1",
+    "VLLM_ASCEND_TREE_O6_ASYNC_PREFIX": lambda: os.getenv("VLLM_ASCEND_TREE_O6_ASYNC_PREFIX", "0") == "1",
+    "VLLM_ASCEND_TREE_O1_SHORT": lambda: os.getenv("VLLM_ASCEND_TREE_O1_SHORT", "0") == "1",
     "VLLM_ASCEND_TREE_O1_LONG": lambda: os.getenv("VLLM_ASCEND_TREE_O1_LONG", "0") == "1",
     "VLLM_ASCEND_TREE_O1_LONG_64K": lambda: os.getenv("VLLM_ASCEND_TREE_O1_LONG_64K", "0") == "1",
     "VLLM_ASCEND_TREE_O2_SWA": lambda: os.getenv("VLLM_ASCEND_TREE_O2_SWA", "0") == "1",

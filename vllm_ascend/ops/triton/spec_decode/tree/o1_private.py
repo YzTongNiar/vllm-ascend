@@ -6,9 +6,13 @@ from vllm_ascend.ops.triton.spec_decode.tree import dsa_v41_tree_1pass as b4
 from vllm_ascend.ops.triton.spec_decode.tree import dsa_v41_tree_p0 as p0
 
 
-def o1_capacity(cap):
+def o1_capacity(cap, o6_safe=None):
     if type(cap) is not int:
         return False
+    if cap in (256, 512, 1024):
+        from vllm_ascend import envs
+
+        return o6_safe is True and envs.VLLM_ASCEND_TREE_O1_SHORT
     if cap in (2048, 4096):
         return True
     from vllm_ascend import envs
@@ -19,12 +23,15 @@ def o1_capacity(cap):
 
 def eligible(plan, q, enabled):
     # max_kv comes from chain_pack: exact host bound or next power of two.
-    # Even the smallest replay of the 2048 gear has start >= 1025-8.
+    # O6 capacity can be optimistic. Require an independent floor for
+    # the unmasked SWA window or use the existing B4 builder.
+    if not plan.get("o6_private_safe", True):
+        return False
     cap = plan.get("max_kv")
     return (enabled and plan["n_req"] == 1 and plan["n"] in (16, 24)
             and q.shape == (plan["n"], 8, 512) and q.dtype == torch.bfloat16
             and q.device.type == "npu" and plan.get("max_q") == 8
-            and o1_capacity(cap))
+            and o1_capacity(cap, plan.get("o6_private_safe")))
 
 
 def _init(plan, workspace, q, cmp_block):
@@ -45,6 +52,16 @@ def _init(plan, workspace, q, cmp_block):
     )
 
 
+def _short_cmp_slots(plan, ratio):
+    # B4 stores history at [0, 512) and tree rows at 512 + node.
+    # The private gather expects floor(start / ratio) + node instead.
+    if ratio not in (1, 2) or plan["max_kv"] // ratio > 512:
+        raise ValueError("Invalid short CMP gear")
+    local, lengths = p0.build_tree_cmp_short_shared_indices_triton(plan, ratio)
+    prefix = plan["start"][:, None, None] // ratio
+    return torch.where(local >= 512, local - 512 + prefix, local).contiguous(), lengths
+
+
 def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
                     enabled=False, compact_swa=False, o3=False, cmp_block=128, short_long, has_long_context,
                     index_source_id=None, ratio=None, long_table=None, long_history=None,
@@ -60,7 +77,7 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
             has_long_context=has_long_context, index_source_id=index_source_id, ratio=ratio,
             long_table=long_table, long_history=long_history, long_nodes=long_nodes,
             long_slots=long_slots, long_len=long_len)
-    if short_long or cmp_block not in (64, 128):
+    if cmp_block not in (64, 128):
         raise ValueError("Inconsistent Long gear or page size")
     n = plan["n"]
     shared = plan["query_metadata"]
@@ -88,6 +105,13 @@ def build_o1_inputs(plan, workspace, q, swa_table, swa_history, swa_nodes, *,
     if not fast_swa:
         p0.gather_tree_rows_fast(plan, state["sw"], 1, swa_table, swa_history, swa_nodes, pages[:n])
     if index_source_id is not None:
+        if short_long:
+            # Visibility depends on topology and ratio only. The captured
+            # tensor operations recompute it on every replay.
+            key = ("short_cmp", ratio)
+            if key not in state:
+                state[key] = _short_cmp_slots(plan, ratio)
+            long_slots, long_len = state[key]
         if ratio not in (1, 2) or long_slots.shape != (n, 1, 512) or long_len.shape != (n, 1):
             raise ValueError("Expected B4 C1/C2 selected slots and lengths")
         p0.gather_tree_rows_fast(plan, long_slots, ratio, long_table, long_history, long_nodes, pages[n:])

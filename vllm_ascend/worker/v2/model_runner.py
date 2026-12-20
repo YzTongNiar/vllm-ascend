@@ -1377,6 +1377,31 @@ class NPUModelRunner(GPUModelRunner):
             ):
                 self.tree_verification_plan["o4_fixed_qsl"] = True
 
+            if (
+                tree_envs.VLLM_ASCEND_TREE_O6_ASYNC_PREFIX
+                and self.tree_verification_plan["graph_requested"]
+                and mixed is None
+                and is_deepseek_v41(self.model_config.hf_config)
+            ):
+                # Pure decode rows are in batch order. The next round can
+                # reorder requests, so pass a fresh mapping on every run.
+                self.tree_verification_plan["prefix_source"] = (
+                    self.req_states.num_computed_tokens.gpu, idx_mapping[:n_req]
+                )
+                # PP1 MRV2 has at most one previous unsettled batch. Each
+                # tree can reject the entire budget, not just the draft depth.
+                # Use completed prefill alone outside the fixed-width path.
+                min_true_start = int(batch_req_state.prefill_len_np[0])
+                if (
+                    n_req == 1 and not self.use_pp and self.pcp_manager is None
+                    and not adaptive_verification_active
+                    and self.model_state.num_new_sampled_tokens_per_step == 1
+                ):
+                    pending = self.vllm_config.max_concurrent_batches - 1
+                    width = max(self.speculator.budget, self.speculator.num_speculative_steps)
+                    upper = self.tree_verification_plan["start_cpu"][0]
+                    min_true_start = max(min_true_start, upper - pending * width)
+                self.tree_verification_plan["o6_private_safe"] = n_req == 1 and min_true_start >= 127
             if mixed is not None:
                 self.tree_verification_plan["mixed_batch"] = mixed
         else:

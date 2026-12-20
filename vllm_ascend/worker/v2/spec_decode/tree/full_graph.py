@@ -241,9 +241,10 @@ class TreeTargetGraph:
         if self.fixed_qsl:
             self.topology.copies = [(p, t) for p, t in self.topology.copies if p != ("qsl",)]
         self.layout = {**layout, **self.topology.value, "graph_capacity": capacity, "graph_workspaces": {}}
+        self.layout.pop("prefix_source", None)
         self.prefixes = torch.empty(len(layout["start_cpu"]), dtype=torch.int32, device=runner.device)
         self.prefix_staging = PrefixStaging(len(layout["start_cpu"]), runner.device)
-        self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+        self._refresh_prefixes(layout)
         self.layout["graph_prefixes"] = self.prefixes
         self.layout["full_graph"] = self
         self.post_graph = None
@@ -316,16 +317,34 @@ class TreeTargetGraph:
         self.stats.set_workspace_bytes("target", id(self), self.stats.tensor_bytes(retained))
         logger.info("Captured DSV4 tree FULL target tokens=%s capacity=%s", n, capacity)
 
+    def _refresh_prefixes(self, layout):
+        source = layout.get("prefix_source")
+        if source is None:
+            self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+            return
+        counts, rows = source
+        if rows.shape != self.prefixes.shape or counts.device != self.prefixes.device or rows.device != counts.device:
+            raise RuntimeError("Invalid FULL tree device prefix source")
+        # Main stream after post-update. Keep this address stable through
+        # target replay and the corresponding accepted-state graph.
+        torch.index_select(counts, 0, rows, out=self.prefixes)
+
     def _stage_target(self, layout):
         self.topology.update({key: layout[key] for key in self.topology.value})
         self.metadata.update(
             {"attention": self.runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
         )
-        self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+        if "prefix_source" not in layout:
+            self._refresh_prefixes(layout)
 
     def replay(self, layout):
         from vllm.config import set_current_vllm_config
         from vllm.forward_context import set_forward_context
+
+        # Snapshot live counts on the replay stream before either staging
+        # path. The captured plan expands this buffer into per-node start.
+        if "prefix_source" in layout:
+            self._refresh_prefixes(layout)
 
         # Slotless Engram reads the live batch, not the graph's private
         # copies. Let its producer stream wait only for the live inputs.
@@ -514,13 +533,28 @@ class TreeFullGraphManager:
         # whose Python loop bounds or request layout differ.
         from vllm_ascend import envs
 
-        o1 = envs.VLLM_ASCEND_TREE_O1_PRIVATE
+        # Keep requested flags distinct even when this gear falls back.
+        flags = (
+            envs.VLLM_ASCEND_TREE_O1_PRIVATE,
+            envs.VLLM_ASCEND_TREE_O2_SWA,
+            envs.VLLM_ASCEND_TREE_O1_LONG,
+            envs.VLLM_ASCEND_TREE_O1_LONG_64K,
+            envs.VLLM_ASCEND_TREE_O3_OPT,
+            envs.VLLM_ASCEND_TREE_O4_BARRIER,
+            envs.VLLM_ASCEND_TREE_O6_ASYNC_PREFIX,
+            envs.VLLM_ASCEND_TREE_O1_SHORT,
+        )
+        # None denotes host staging. False is a device gather with B4 fallback.
+        safe = layout["o6_private_safe"] if "prefix_source" in layout else None
+        o1 = flags[0] and safe is not False
         if o1:
             from vllm_ascend.ops.triton.spec_decode.tree.o1_private import o1_capacity
-            o1 = o1_capacity(capacity)
-        key = (desc, tuple(layout["qsl_cpu"]), capacity, o1, o1 and envs.VLLM_ASCEND_TREE_O2_SWA,
-               envs.VLLM_ASCEND_TREE_O3_OPT, envs.VLLM_ASCEND_TREE_O4_BARRIER,
-               layout.get("o4_fixed_qsl", False))
+
+            o1 = o1_capacity(capacity, safe)
+        key = (
+            desc, tuple(layout["qsl_cpu"]), capacity, o1, o1 and flags[1],
+            flags, layout.get("o4_fixed_qsl", False), safe,
+        )
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)
         if target is None:
@@ -532,7 +566,8 @@ class TreeFullGraphManager:
                 rank = getattr(self.runner, "rank", None)
                 msg = (
                     f"[tree_full_graph] captured target key=(capacity={capacity}, o1={o1}, "
-                    f"o2={key[4]}, n={desc.num_tokens}, qsl={key[1]}, rank={rank})"
+                    f"o2={key[4]}, n={desc.num_tokens}, qsl={key[1]}, rank={rank}, desc={desc!r}, "
+                    f"flags(o1,o2,long,long64k,o3,o4,o6,o1_short)={flags}, fixed_qsl={key[6]}, o6_safe={safe})"
                 )
                 logger.info("%s", msg)
         return target.replay(layout)
