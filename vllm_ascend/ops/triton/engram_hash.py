@@ -91,7 +91,10 @@ def _hash_ids_kernel(
     num_layers = tl.num_programs(1)
     valid = token < num_tokens
     # The request search lives in _engram_req_index_kernel (see its docstring).
-    req = tl.load(req_ids + token, valid, other=0).to(tl.int64)
+    if req_ids is None:
+        req = tl.full((BLOCK_T,), 0, tl.int64)
+    else:
+        req = tl.load(req_ids + token, valid, other=0).to(tl.int64)
     chunk_idx = tl.load(query_start_loc + req * query_stride)
     chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
     chunk_start = tl.load(positions + chunk_idx * position_stride)
@@ -191,11 +194,18 @@ def tree_hash_ids(state, input_ids, positions, query_start_loc, dead_mask, histo
     output = input_ids.new_empty((tokens, layers, (ngram - 1) * heads), dtype=torch.int32)
     if tokens == 0:
         return output
-    req_ids = input_ids.new_empty(tokens, dtype=torch.int32)
+    from vllm_ascend import envs
+
     blocks = triton.cdiv(tokens, 32)
-    _engram_req_index_kernel[(blocks,)](
-        query_start_loc, req_ids, tokens, query_start_loc.numel() - 1, query_start_loc.stride(0), BLOCK_T=32
-    )
+    # min(lower_bound, num_query_rows - 1) is zero for one row,
+    # including padded tokens. Keep multi-row search separate on Ascend.
+    if envs.VLLM_ASCEND_TREE_O4_BARRIER and query_start_loc.numel() == 2:
+        req_ids = None
+    else:
+        req_ids = input_ids.new_empty(tokens, dtype=torch.int32)
+        _engram_req_index_kernel[(blocks,)](
+            query_start_loc, req_ids, tokens, query_start_loc.numel() - 1, query_start_loc.stride(0), BLOCK_T=32
+        )
     _hash_ids_kernel[(blocks, layers)](
         input_ids, state.token_map, dead_mask, positions, None, query_start_loc, req_ids,
         state.multipliers, state.primes, state.offsets, None, history, history_dead, output,

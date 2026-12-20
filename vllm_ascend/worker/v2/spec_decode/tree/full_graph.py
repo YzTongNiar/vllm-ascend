@@ -235,6 +235,11 @@ class TreeTargetGraph:
             (path, tensor) for path, tensor in self.metadata.copies if tensor.data_ptr() not in output_pointers
         ]
         self.topology = GraphMetadata({key: layout[key] for key in ("parents", "depths", "num_nodes", "qsl")})
+        # Keep the captured QSL clone alive. The manager keys these
+        # graphs by every boundary, so only three inputs can change.
+        self.fixed_qsl = layout.get("o4_fixed_qsl", False)
+        if self.fixed_qsl:
+            self.topology.copies = [(p, t) for p, t in self.topology.copies if p != ("qsl",)]
         self.layout = {**layout, **self.topology.value, "graph_capacity": capacity, "graph_workspaces": {}}
         self.prefixes = torch.empty(len(layout["start_cpu"]), dtype=torch.int32, device=runner.device)
         self.prefix_staging = PrefixStaging(len(layout["start_cpu"]), runner.device)
@@ -302,6 +307,8 @@ class TreeTargetGraph:
             *(tensor for _, tensor in self.metadata.copies),
             *(tensor for _, tensor in self.topology.copies),
         ]
+        if self.fixed_qsl:
+            retained.append(self.topology.value["qsl"])
         for workspace in self.layout["graph_workspaces"].values():
             retained.extend(tensor for buffers in workspace.buffers._buffers.values() for tensor in buffers)
             retained.extend(tensor for views in workspace.views.values() for tensor in views)
@@ -309,15 +316,25 @@ class TreeTargetGraph:
         self.stats.set_workspace_bytes("target", id(self), self.stats.tensor_bytes(retained))
         logger.info("Captured DSV4 tree FULL target tokens=%s capacity=%s", n, capacity)
 
-    def replay(self, layout):
-        from vllm.config import set_current_vllm_config
-        from vllm.forward_context import set_forward_context
-
+    def _stage_target(self, layout):
         self.topology.update({key: layout[key] for key in self.topology.value})
         self.metadata.update(
             {"attention": self.runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
         )
         self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+
+    def replay(self, layout):
+        from vllm.config import set_current_vllm_config
+        from vllm.forward_context import set_forward_context
+
+        # Slotless Engram reads the live batch, not the graph's private
+        # copies. Let its producer stream wait only for the live inputs.
+        early = (
+            self.fixed_qsl and self.replays > 0
+            and getattr(self.runner.model_state, "_engram_inputs", None) is not None
+        )
+        if not early:
+            self._stage_target(layout)
         prepare_engram = getattr(self.runner.model_state, "prepare_engram", None)
         if prepare_engram is not None and getattr(self.runner.model_state, "_engram_inputs", None) is not None:
             n = self.desc.num_tokens
@@ -334,6 +351,8 @@ class TreeTargetGraph:
                 ),
             ):
                 prepare_engram()
+        if early:
+            self._stage_target(layout)
         cp._LAYOUT, cp._PLAN = self.layout, self.plan
         self.plan["committed"] = False
         self.graph.replay()
@@ -500,7 +519,8 @@ class TreeFullGraphManager:
             from vllm_ascend.ops.triton.spec_decode.tree.o1_private import o1_capacity
             o1 = o1_capacity(capacity)
         key = (desc, tuple(layout["qsl_cpu"]), capacity, o1, o1 and envs.VLLM_ASCEND_TREE_O2_SWA,
-               envs.VLLM_ASCEND_TREE_O3_OPT)
+               envs.VLLM_ASCEND_TREE_O3_OPT, envs.VLLM_ASCEND_TREE_O4_BARRIER,
+               layout.get("o4_fixed_qsl", False))
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)
         if target is None:

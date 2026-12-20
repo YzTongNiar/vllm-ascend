@@ -1365,6 +1365,18 @@ class NPUModelRunner(GPUModelRunner):
                 hidden_slice_ok=hidden_slice_ok,
             )
             self.tree_verification_plan["graph_requested"] = batch_desc.cg_mode == CUDAGraphMode.FULL
+            from vllm_ascend import envs as tree_envs
+
+            # No adaptive reallocation or mixed-batch reindexing. The device
+            # boundaries are the same ones in the CPU graph key.
+            if (
+                tree_envs.VLLM_ASCEND_TREE_O4_BARRIER
+                and self.tree_verification_plan["graph_requested"]
+                and mixed is None
+                and not adaptive_verification_active
+            ):
+                self.tree_verification_plan["o4_fixed_qsl"] = True
+
             if mixed is not None:
                 self.tree_verification_plan["mixed_batch"] = mixed
         else:
