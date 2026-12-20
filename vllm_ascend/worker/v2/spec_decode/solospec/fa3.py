@@ -6,7 +6,13 @@ from typing import NamedTuple
 
 import torch
 
-FA3_GRAPH_BUCKETS = (256, 1024, 4096, 32768)
+# Keep a 128K prompt and its decode tail in one capture (1056 physical pages).
+FA3_GRAPH_BUCKETS = (256, 1024, 4096, 32768, 135168)
+
+
+def fa3_graph_supported(batch: int, longest_prefix: int) -> bool:
+    """Use exact active batches, including partially drained serving batches."""
+    return 1 <= batch <= 8 and 0 < longest_prefix <= FA3_GRAPH_BUCKETS[-1]
 
 
 def logical_kv(k: torch.Tensor, v: torch.Tensor, kv_heads: int):

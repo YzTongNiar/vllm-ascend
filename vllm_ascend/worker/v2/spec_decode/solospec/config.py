@@ -46,11 +46,12 @@ class SoloSpecSpeculatorConfig(SpeculatorConfig):
         chain with ``AscendLiteTreeScorer``; falls back to diffusion argmax when
         False.
       - ``use_fa3`` (bool, default False): Use noncausal paged FA3 for the
-        draft prefix, with device lengths and graph buckets through 32768.
+        draft prefix, with device lengths and graph buckets through 135168.
       - ``use_fa3_target`` (bool, default False): Select FA3 on the target
         independently of the draft prefix backend.
-      - ``use_draft_graph`` (bool, default False): Capture TP4 Q32 B1/B2 proposals
-        on A3. With FIA, prefixes through 256 tokens use a masked graph. With fused
+      - ``use_draft_graph`` (bool, default False): Capture TP4 Q32 proposals
+        on A3. FA3 supports active batches 1 through 8. FIA supports B1/B2
+        and uses a masked graph for prefixes through 256 tokens. With fused
         operations, one local KV head and dimension 256, prefixes through
         1024 use updatable paged attention. Other lengths run eagerly.
       - ``slice_lm_head`` (bool, default True): Project LM head only on the mask

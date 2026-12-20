@@ -12,6 +12,7 @@ import torch
 from vllm_ascend.worker.v2.spec_decode.solospec.config import SoloSpecSpeculatorConfig
 from vllm_ascend.worker.v2.spec_decode.solospec.fa3 import (
     FA3Prefix,
+    fa3_graph_supported,
     fa3_pages,
     live_page_table,
     logical_kv,
@@ -39,6 +40,20 @@ def test_fa3_options_independent(option):
 def test_fa3_graph_buckets(length, pages):
     assert fa3_pages(length, 128, 64, graph=True) == pages
     assert fa3_pages(length, 128, 64, graph=False) == (length + 127) // 128
+
+
+@pytest.mark.parametrize("batch", range(1, 9))
+def test_fa3_long_graph_limits(batch):
+    for length in (32769, 118272, 131072, 131073, 132096, 135168):
+        assert fa3_graph_supported(batch, length)
+        assert fa3_pages(length, 128, 2048, graph=True) == 1056
+    assert fa3_pages(132096, 128, 1032, graph=True) == 1032
+    assert not fa3_graph_supported(batch, 135169)
+    assert not fa3_graph_supported(batch, 0)
+    assert not fa3_graph_supported(0, 131072)
+    assert not fa3_graph_supported(9, 131072)
+    with pytest.raises(ValueError, match="block table"):
+        fa3_pages(131073, 128, 1024, graph=True)
 
 
 def test_fa3_table_capacity():
@@ -116,21 +131,21 @@ def test_fa3_read_only_paged_attention(monkeypatch, lengths, hnd):
     assert torch.equal(arena, before)
 
 
-@pytest.mark.parametrize("pages", [2, 8, 32, 256])
-def test_fa3_replay_refreshes_lengths_and_metadata(pages):
-    tokens = torch.arange(64).reshape(2, 32)
-    lengths = [pages * 128 - 13, 7]
+@pytest.mark.parametrize("batch,pages", [(2, p) for p in (2, 8, 32, 256)] + [(b, 1056) for b in range(1, 9)])
+def test_fa3_replay_refreshes_lengths_and_metadata(batch, pages):
+    tokens = torch.arange(batch * 32).reshape(batch, 32)
+    lengths = [pages * 128 - 13 - i * 17 for i in range(batch)]
     positions = torch.tensor(lengths)[:, None] + torch.arange(32)
-    blocks = torch.arange(2 * pages, dtype=torch.int32).reshape(2, pages)
-    slots = torch.tensor([7, 3])
+    blocks = torch.arange(batch * pages, dtype=torch.int32).reshape(batch, pages)
+    slots = torch.arange(2 * batch * 3, dtype=torch.int32).reshape(2, batch, 3)
     prefix = FA3Prefix(torch.tensor(lengths, dtype=torch.int32), torch.tensor([53, 1], dtype=torch.int32))
     inputs = tokens, positions, blocks, slots, *prefix
     buffers = tuple(torch.zeros_like(x) for x in inputs)
     addresses = [x.data_ptr() for x in buffers]
     graph = Mock()
-    output = torch.zeros(2, 15)
+    output = torch.zeros(batch, 15)
     cached = graph, buffers, output, None, None, None
-    spec = SimpleNamespace(_draft_graphs={(2, pages): cached})
+    spec = SimpleNamespace(_draft_graphs={(batch, pages): cached}, _logged_fa3_replays=set())
     assert AscendSoloSpecSpeculator._graph_propose(spec, *inputs[:4], lengths, prefix) is output
     graph.replay.assert_called_once_with()
     assert [x.data_ptr() for x in cached[1]] == addresses
@@ -145,3 +160,14 @@ def test_fa3_replay_refreshes_lengths_and_metadata(pages):
     assert args.args[2] == lengths and args.args[3] is blocks
     assert args.kwargs["fa3"].cache_seqlens is prefix.cache_seqlens
     assert args.kwargs["fa3"].scheduler_metadata is prefix.scheduler_metadata
+
+    # Reorder requests and change every graph input in-place on the next replay.
+    new_lengths = [x + 1 for x in reversed(lengths)]
+    new_prefix = FA3Prefix(prefix.cache_seqlens.flip(0) + 1, prefix.scheduler_metadata + 1)
+    changed = tokens.flip(0) + 1, positions.flip(0) + 1, blocks.flip(0) + 1, slots.flip(1) + 1
+    assert AscendSoloSpecSpeculator._graph_propose(spec, *changed, new_lengths, new_prefix) is output
+    assert graph.replay.call_count == 2
+    assert [x.data_ptr() for x in buffers] == addresses
+    assert spec._logged_fa3_replays == {(batch, pages)}
+    for buffer, value in zip(buffers, (*changed, *new_prefix), strict=True):
+        assert torch.equal(buffer, value)

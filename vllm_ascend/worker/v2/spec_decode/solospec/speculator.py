@@ -47,8 +47,8 @@ from vllm_ascend.worker.v2.spec_decode.solospec.config import (
     SoloSpecSpeculatorConfig,
 )
 from vllm_ascend.worker.v2.spec_decode.solospec.fa3 import (
-    FA3_GRAPH_BUCKETS,
     FA3Prefix,
+    fa3_graph_supported,
     fa3_pages,
     live_page_table,
     logical_kv,
@@ -405,6 +405,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
 
         self.use_draft_graph = opts["use_draft_graph"] and not vllm_config.model_config.enforce_eager
         self._draft_graphs: dict[tuple[int, int], Any] = {}
+        self._logged_fa3_replays: set[tuple[int, int]] = set()
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.lora_ctrl: dict[str, Any] = {"mode": "off", "slice_start": 0, "slice_end": 0}
@@ -522,6 +523,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         kernel_block_sizes=None,
     ) -> None:
         self._draft_graphs.clear()
+        self._logged_fa3_replays.clear()
         self.fa_group_id = None
         self.fa_blocks_per_manager = 1
         self.model_state = model_state
@@ -887,6 +889,16 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
                 raise RuntimeError("SoloSpec graph input geometry changed")
             dst.copy_(src)
         _replay_draft(graph, update_stream, lengths)
+        if fa3 is not None and key not in self._logged_fa3_replays:
+            # This is a cache hit with refreshed inputs, distinct from the capture self-check.
+            self._logged_fa3_replays.add(key)
+            logger.info(
+                "SoloSpec FA3 cached draft replay B=%d pages=%d prefix_min=%d prefix_max=%d",
+                batch,
+                key[1],
+                min(lengths),
+                max(lengths),
+            )
         return output
 
     def _graph_body(self, tokens, positions, blocks, slots, lengths, *fa3_buffers, capture_dynamic=False):
@@ -988,7 +1000,7 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         graph_eligible = (
             self.use_draft_graph
             and self.device.type == "npu"
-            and batch_size <= 2
+            and (fa3_graph_supported(batch_size, max(prefix_lens)) if self.use_fa3 else batch_size <= 2)
             and self.tp_size == 4
             and q_len == 32
             and num_steps == self.num_speculative_steps
@@ -997,7 +1009,6 @@ class AscendSoloSpecSpeculator(DraftModelSpeculator):
         )
         fa3 = None
         if self.use_fa3:
-            graph_eligible = graph_eligible and max(prefix_lens) <= FA3_GRAPH_BUCKETS[-1]
             pages = fa3_pages(max(prefix_lens), self._physical_block_size, fa_bt.shape[1], graph_eligible)
             fa_bt = fa_bt[:, :pages]
             fa3 = prepare_fa3_prefix(
