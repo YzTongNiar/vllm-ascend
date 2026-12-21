@@ -1,8 +1,8 @@
 import os
-import sys
+from pathlib import Path
 
 # Ensure custom OPP libs are discoverable before importing torch_npu
-_WT = "/mnt/share/t00886357/tree_261025/.worktrees/integration"
+_WT = Path(__file__).resolve().parents[2]
 _OPP = os.path.join(_WT, "vllm_ascend", "_cann_ops_custom", "vendors", "custom_transformer")
 if os.path.isdir(_OPP):
     cur = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
@@ -13,9 +13,6 @@ vllm_ascend.register()
 import torch
 import torch_npu  # noqa: F401
 import vllm_ascend.vllm_ascend_C  # noqa: F401
-
-sys.path.insert(0, os.path.join(_WT, "tests", "dsv41", "reference"))
-import oracles  # noqa: E402
 
 from vllm_ascend.ops.triton.compressor.compressor_triton import (  # noqa: E402
     _cube_core_num,

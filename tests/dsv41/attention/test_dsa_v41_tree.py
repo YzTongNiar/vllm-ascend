@@ -72,7 +72,7 @@ class Array(np.ndarray):
         strides = tuple(s // self.itemsize for s in self.strides)
         return strides if dim is None else strides[dim]
 
-    device = "cpu"
+    device = SimpleNamespace(type="cpu")
 
 
 def array(x):

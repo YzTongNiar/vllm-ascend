@@ -309,6 +309,7 @@ class TestEngram(unittest.TestCase):
         modules = {
             "torch": torch,
             "vllm.models.deepseek_v41.common.engram": NS(DEAD_ID=-7),
+            "vllm_ascend": NS(envs=NS(VLLM_ASCEND_TREE_O4_BARRIER=False)),
             "vllm_ascend.ops.triton.engram_hash": kernels,
             "vllm_ascend.ops.triton.engram_lookback": NS(_gather_lookback_kernel={4: Mock(), (4,): Mock()}),
             SPEC_MODULE + ".tree": NS(chain_pack=NS(_LAYOUT={"mixed_batch": self.mixed})),
