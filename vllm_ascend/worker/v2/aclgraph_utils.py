@@ -259,9 +259,12 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and self.tree_batch_shape == (num_reqs, num_tokens)
             and num_active_loras == 0
             and num_ubatches == 1
+            and self.model_runner.dp_size == 1
         ):
-            # The final decode round can contain a truncated tree. Capture its
-            # exact shape lazily rather than silently dropping it into eager.
+            # Single-DP: the final decode round can contain a truncated tree.
+            # Capture its exact shape lazily rather than silently dropping it
+            # into eager. Multi-DP must use super().dispatch() so all DP ranks
+            # agree on a pre-captured FULL shape or fall back to eager together.
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.FULL,
                 num_tokens=num_tokens,
@@ -280,19 +283,19 @@ class ModelAclGraphManager(ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        if self.tree_full_graph_manager is not None:
-            from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import chain_layout_active
-
-            if chain_layout_active():
-                return self.tree_full_graph_manager.run(desc)
-        num_tokens = desc.num_tokens
-        assert self.update_stream is not None
-        with set_current_vllm_config(self.vllm_config):
-            attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
-        attn_metadata = self.model_runner.model_state.attn_metadata
-
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
+            if self.tree_full_graph_manager is not None:
+                from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import chain_layout_active
+
+                if chain_layout_active():
+                    return self.tree_full_graph_manager.run(desc)
+            num_tokens = desc.num_tokens
+            assert self.update_stream is not None
+            with set_current_vllm_config(self.vllm_config):
+                attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
+            attn_metadata = self.model_runner.model_state.attn_metadata
+
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             if prepare_engram is not None:
                 # Match FULL replay's DP padding before lookup consumes it.
@@ -399,7 +402,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             )
         try:
             with communicator_switch():
-                return super().capture(
+                ret = super().capture(
                     model,
                     model_state,
                     input_buffers,
@@ -413,6 +416,17 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                 )
+            if self.tree_full_graph_manager is not None:
+                self.tree_full_graph_manager.precapture_a5(
+                    model_state,
+                    input_buffers,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    self._capture_descs.get(CUDAGraphMode.FULL, []),
+                    pcp_manager=pcp_manager,
+                )
+            return ret
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:

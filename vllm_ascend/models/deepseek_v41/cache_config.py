@@ -268,18 +268,67 @@ def get_deepseek_v41_pool_bytes_per_block(groups):
     return sum(page_sizes)
 
 
+def get_a5_tree_scratch_blocks(
+    vllm_config: VllmConfig,
+    specs: dict,
+    layer_tuples: list[tuple[str, ...]],
+) -> int:
+    """Reserve tail physical pages per layer tuple for A5 zero-copy tree verify.
+
+    These pages live at ``[num_blocks, num_blocks + scratch_blocks)`` inside
+    each tuple's backing tensor (identical base pointer and ``block_stride`` as
+    scheduler-owned history pages). The scheduler only sees ``num_blocks``.
+    """
+    if not uses_a5_packed_cache():
+        return 0
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    tree_cfg = getattr(get_ascend_config(), "tree_spec_config", None)
+    if tree_cfg is None or not getattr(tree_cfg, "enabled", False):
+        return 0
+    import math
+
+    budget = max(int(getattr(tree_cfg, "budget", 15)), 1)
+    # Power-of-two lane stride >= (1 + budget), bounded by C2 storage block size (64).
+    lane_stride = max(16, 1 << budget.bit_length())
+    if lane_stride > 64:
+        raise ValueError(f"A5 tree row-partitioned scratch requires budget <= 63, got {budget}")
+    max_reqs = max(int(getattr(vllm_config.scheduler_config, "max_num_seqs", 1)), 1)
+    block_size = int(getattr(vllm_config.cache_config, "block_size", 128))
+    max_need = 0
+    for layer_names in layer_tuples:
+        n_swa = sum(
+            1
+            for name in layer_names
+            if isinstance(specs.get(name), AscendSlidingWindowMLASpec) and ".mtp." not in f".{name}"
+        )
+        swa_lanes = max(1, block_size // lane_stride)
+        need = n_swa * math.ceil(max_reqs / swa_lanes)
+        if layer_names and layer_names[0].endswith(".long_kv_cache"):
+            long_spec = specs[layer_names[0]]
+            ratio = int(getattr(long_spec, "tokens_per_state", 1) or 1)
+            long_bs = max(1, block_size // ratio)
+            long_lanes = max(1, long_bs // lane_stride)
+            need += math.ceil(max_reqs / long_lanes)
+        max_need = max(max_need, need)
+    return max_need
+
+
 def get_deepseek_v41_kv_cache_config(
     vllm_config: VllmConfig,
     groups: list[KVCacheGroupSpec],
     available_memory: int,
 ) -> KVCacheConfig:
     """Allocate independent layer slots backed by one global block-ID pool."""
-    page_sizes, layer_tuples = get_layer_tuples(_specs_from_groups(groups))
-    capacity = max(available_memory // sum(page_sizes), 0)
+    specs = _specs_from_groups(groups)
+    page_sizes, layer_tuples = get_layer_tuples(specs)
+    scratch_blocks = get_a5_tree_scratch_blocks(vllm_config, specs, layer_tuples)
+    capacity = max(available_memory // sum(page_sizes) - scratch_blocks, 0)
     num_blocks = may_override_num_blocks(vllm_config, capacity)
+    total_blocks = num_blocks + scratch_blocks
     tensors: list[KVCacheTensor] = []
     for page_size, layer_names in zip(page_sizes, layer_tuples):
-        size = num_blocks * page_size
+        size = total_blocks * page_size
         tensors.append(
             KVCacheTensor(
                 size=size,

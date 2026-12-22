@@ -335,6 +335,15 @@ class DeepseekV41MoE(nn.Module):
 def get_spec_layer_idx_from_weight_name(config: PretrainedConfig, weight_name: str) -> int | None:
     if weight_name.startswith("mtp."):
         return 0
+    # Support layer-reduced checkpoints (via symlinked config.json) cleanly.
+    prefix = "model.layers." if weight_name.startswith("model.layers.") else ("layers." if weight_name.startswith("layers.") else None)
+    if prefix is not None:
+        rest = weight_name[len(prefix) :]
+        dot = rest.find(".")
+        if dot > 0 and rest[:dot].isdigit():
+            layer_idx = int(rest[:dot])
+            if layer_idx >= int(config.num_hidden_layers):
+                return layer_idx
     return None
 
 

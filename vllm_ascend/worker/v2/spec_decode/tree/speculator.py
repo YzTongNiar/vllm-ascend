@@ -133,8 +133,11 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self.tree_graph_stats = TreeGraphStats()
         if self._dsv4_dspark_draft and self.topk > 1:
             if not vllm_config.model_config.enforce_eager:
-                if vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL:
-                    raise ValueError("DSV4 tree graph execution requires FULL mode")
+                if vllm_config.compilation_config.cudagraph_mode not in (
+                    CUDAGraphMode.FULL,
+                    CUDAGraphMode.FULL_DECODE_ONLY,
+                ):
+                    raise ValueError("DSV4 tree graph execution requires FULL or FULL_DECODE_ONLY mode")
             parallel = vllm_config.parallel_config
             for name in (
                 "pipeline_parallel_size",

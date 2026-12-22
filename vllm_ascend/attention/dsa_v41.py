@@ -201,6 +201,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
     c2_metadata_group_id: int | None = None
     global_metadata: "AscendDSAV41Metadata | None" = None
     cp_token_range: tuple[int, int, int, int] | None = None
+    tree_phases: tuple["AscendDSAV41Metadata | None", "AscendDSAV41Metadata | None"] | None = None
 
 
 @dataclass(frozen=True)
@@ -325,11 +326,17 @@ class AscendDSAV41Impl:
             f"{prefix}.compressor.state_cache" if role.is_kv_source and role.compress_ratio == 2 else None
         )
 
-    def _get_layer_metadata(self, metadata) -> DeepseekV41LayerMetadata:
-        swa = metadata[self.swa_prefix]
-        long_kv = metadata[self.long_kv_source_prefix] if self.long_kv_source_prefix is not None else None
-        index_k = metadata[self.index_k_source_prefix] if self.index_k_source_prefix is not None else None
-        compressor_state = metadata[self.compressor_state_prefix] if self.compressor_state_prefix is not None else None
+    def _get_layer_metadata(self, metadata, *, tree_phase: int | None = None) -> DeepseekV41LayerMetadata:
+        def _resolve(key):
+            val = metadata[key]
+            if tree_phase is not None and val.tree_phases is not None:
+                return val.tree_phases[tree_phase]
+            return val
+
+        swa = _resolve(self.swa_prefix)
+        long_kv = _resolve(self.long_kv_source_prefix) if self.long_kv_source_prefix is not None else None
+        index_k = _resolve(self.index_k_source_prefix) if self.index_k_source_prefix is not None else None
+        compressor_state = _resolve(self.compressor_state_prefix) if self.compressor_state_prefix is not None else None
         return DeepseekV41LayerMetadata(
             attention=long_kv,
             swa=swa,
@@ -889,6 +896,227 @@ class AscendDSAV41Impl:
         )
         return shared[schedule_key]
 
+    def _tree_long_source_a5(self, attn, hidden, cos, sin, metadata, plan, workspace, scratch_base):
+        from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
+            allocate_a5_scratch_plane,
+            build_a5_scratch_write_slots,
+            build_a5_verify_block_table,
+        )
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+        ratio = self.role.compress_ratio
+        n = plan["n"]
+        n_req = plan["n_req"]
+        compressor = attn.compressor
+        long_cache = attn.long_kv_cache.kv_cache[0]
+        k_cache, s_cache = attn.indexer.k_cache.kv_cache[0]
+        folded_cache = (
+            attn.indexer.k_cache_folded.kv_cache[0]
+            if getattr(attn.indexer, "k_cache_folded", None) is not None
+            else None
+        )
+        if ratio == 2:
+            layout = chain_pack._LAYOUT
+            ring_block_ids = metadata.compressor.state.block_table[:n_req, 0].contiguous()
+            x = hidden.float()
+            latent, _ = compressor.pool_projected_tree(
+                compressor.wkv(x),
+                compressor.wgate(x),
+                layout["parents"][:n_req].contiguous(),
+                layout["depths"][:n_req].contiguous(),
+                plan["req_ids"],
+                plan["prefix_lens"],
+                ring_block_ids,
+                plan["query_start_loc"],
+            )
+            chain_pack.register_c2_ring_commit(compressor, ring_block_ids)
+            pos = (plan["start"] + plan["depths"] - 1).clamp_min(0).long()
+            full_cos, full_sin = get_full_cos_and_sin_dsa_for_layer(attn.rotary_emb.layername)
+            cos, sin = full_cos.index_select(0, pos), full_sin.index_select(0, pos)
+        else:
+            latent = compressor(hidden)
+
+        storage_bs = int(long_cache.shape[1])
+        plane_key = (
+            "a5_long",
+            long_cache.untyped_storage().data_ptr(),
+            long_cache.storage_offset(),
+            self.long_kv_source_prefix,
+        )
+        long_alloc = allocate_a5_scratch_plane(
+            plan, long_cache, plane_key, storage_bs, scratch_base=scratch_base
+        )
+        flat_slots = workspace.buffers.acquire("a5_long_flat", (n,), torch.int64, hidden.device)
+        coords_2d = workspace.buffers.acquire("a5_long_coords", (n, 2), torch.int32, hidden.device)
+        build_a5_scratch_write_slots(plan, long_alloc, ratio, flat_out=flat_slots, coords_out=coords_2d)
+
+        # Quantize & write MXFP4 index K/scale into the same scratch pages (disjoint intra-page offset).
+        idx_key = attn.indexer.k_norm(attn.indexer.wk(latent)).view(-1, 1, attn.indexer.width)
+        DeviceOperator.apply_partial_rotary_inplace(
+            idx_key, cos, sin, start=attn.indexer.width - attn.indexer.rope_width, end=attn.indexer.width
+        )
+        attn.packed_cache_ops.write_index_cache((k_cache, s_cache), coords_2d, idx_key.squeeze(1))
+
+        # Apply forward RoPE and write MXFP4 compressed long KV into scratch pages.
+        latent = latent.view(-1, 1, attn.head_dim)
+        self._apply_rotary(attn, latent, cos, sin)
+        attn.packed_cache_ops.write_attention_cache(
+            long_cache, flat_slots, latent.view(n, attn.head_dim), kind="cmp"
+        )
+
+        # Register accepted-branch direct byte-copy commits (and post-commit folded refresh if candidate source).
+        long_bt = metadata.attention.block_table[:n_req].contiguous()
+        idx_bt = metadata.indexer.cache.block_table[:n_req].contiguous()
+        chain_pack.register_a5_scratch_commit(
+            long_cache, long_alloc, long_bt, ratio, cache_group_key=self.long_kv_source_prefix
+        )
+        chain_pack.register_a5_scratch_commit(
+            k_cache, long_alloc, idx_bt, ratio, cache_group_key=self.index_k_source_prefix
+        )
+        chain_pack.register_a5_scratch_commit(
+            s_cache, long_alloc, idx_bt, ratio, cache_group_key=self.index_k_source_prefix
+        )
+        if folded_cache is not None:
+            chain_pack.register_a5_folded_commit(k_cache, s_cache, folded_cache, idx_bt, ratio)
+
+        # Fixed-tail-column verification block table [n_req, W_cmp + 1] in workspace-owned buffer.
+        w_cmp = int(metadata.attention.block_table.shape[1])
+        cmp_bt_buf = workspace.buffers.acquire("a5_cmp_bt", (n_req, w_cmp + 1), torch.int32, hidden.device)
+        cmp_bt = build_a5_verify_block_table(metadata.attention.block_table, long_alloc, n_req, out=cmp_bt_buf)
+        return long_cache, (k_cache, s_cache, folded_cache), long_alloc, cmp_bt, w_cmp
+
+    def _forward_tree_a5(self, attn, hidden_states, metadata, output):
+        from vllm_ascend.ops import packaged_attention as packaged_ops
+        from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
+            allocate_a5_scratch_plane,
+            build_a5_scratch_write_slots,
+            build_a5_tree_ori_indices,
+            build_a5_verify_block_table,
+        )
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+        from vllm_ascend.worker.v2.spec_decode.tree.node_pool import node_workspace
+
+        plan = chain_pack._build_plan(hidden_states.shape[0], hidden_states.device)
+        workspace = node_workspace(self, plan)
+        shared = plan["query_metadata"]
+        n = plan["n"]
+        n_req = plan["n_req"]
+        scratch_base = int((chain_pack._LAYOUT or {}).get("a5_scratch_base", 0))
+        if scratch_base <= 0:
+            raise RuntimeError("A5 tree verification requires a5_scratch_base > 0 in tree layout")
+
+        hidden = hidden_states[:n]
+        if not plan["hidden_slice_ok"]:
+            hidden = hidden.index_select(0, plan["hidden_ids"])
+        cos, sin = metadata.rope(attn.rotary_emb.layername, n)
+        q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
+
+        # 1. SWA packed scratch plane (MXFP8, 544B/row)
+        swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache[0]
+        swa_bs = int(swa_cache.shape[1])
+        swa_plane_key = (
+            "a5_swa",
+            swa_cache.untyped_storage().data_ptr(),
+            swa_cache.storage_offset(),
+            self.swa_prefix,
+        )
+        swa_alloc = allocate_a5_scratch_plane(
+            plan, swa_cache, swa_plane_key, swa_bs, scratch_base=scratch_base
+        )
+        swa_written = plan.setdefault("a5_written_planes", set())
+        if swa_plane_key not in swa_written:
+            flat_slots = workspace.buffers.acquire("a5_swa_flat", (n,), torch.int64, q.device)
+            coords_2d = workspace.buffers.acquire("a5_swa_coords", (n, 2), torch.int32, q.device)
+            build_a5_scratch_write_slots(plan, swa_alloc, 0, flat_out=flat_slots, coords_out=coords_2d)
+            attn.packed_cache_ops.write_attention_cache(
+                swa_cache, flat_slots, kv.view(n, attn.head_dim), kind="win"
+            )
+            chain_pack.register_a5_scratch_commit(
+                swa_cache,
+                swa_alloc,
+                metadata.swa.block_table[:n_req].contiguous(),
+                0,
+                cache_group_key=self.swa_prefix,
+            )
+            swa_written.add(swa_plane_key)
+
+        w_swa = int(metadata.swa.block_table.shape[1])
+        swa_bt_buf = workspace.buffers.acquire("a5_swa_bt", (n_req, w_swa + 1), torch.int32, q.device)
+        ori_bt = build_a5_verify_block_table(metadata.swa.block_table, swa_alloc, n_req, out=swa_bt_buf)
+
+        ori_key = ("a5_ori_idx", w_swa, swa_alloc.lane_stride, swa_bs, attn.window_size)
+        if ori_key not in shared:
+            shared[ori_key] = build_a5_tree_ori_indices(
+                plan,
+                w_swa,
+                swa_alloc.lane_stride,
+                storage_bs=swa_bs,
+                window_size=attn.window_size,
+            )
+        ori_indices, ori_lengths = shared[ori_key]
+
+        # 2. Optional Long-Context (C2 / C1) packed scratch plane + MXFP4 Indexer
+        cmp_cache = cmp_bt = cmp_indices = cmp_lengths = None
+        if self.role.has_long_context:
+            source_key = ("a5_source", self.long_kv_source_prefix)
+            if self.role.is_kv_source:
+                shared[source_key] = self._tree_long_source_a5(
+                    attn, hidden, cos, sin, metadata, plan, workspace, scratch_base
+                )
+            cmp_cache, idx_caches, long_alloc, cmp_bt, w_cmp = shared[source_key]
+            if self.role.is_index_source:
+                shared["a5_long_sel"] = attn.indexer.select_tree_a5(
+                    hidden,
+                    qr,
+                    cos,
+                    sin,
+                    idx_caches,
+                    metadata.indexer.cache.block_table,
+                    long_alloc,
+                    w_cmp,
+                    self.role,
+                    self.topology,
+                    plan,
+                )
+            cmp_indices, cmp_lengths = shared["a5_long_sel"]
+
+        # 3. Single-pass Dual-KV mixed_quant_sparse_flash_mla (split_kv=False shared metadata)
+        smla_key = ("a5_smla_meta", n, n_req)
+        if smla_key not in shared:
+            dummy_len = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
+            shared[smla_key] = attn.packed_cache_ops.build_smla_metadata(
+                dummy_len, plan["query_start_loc"], split_kv=False
+            )
+        smla_meta = shared[smla_key]
+
+        result, _ = packaged_ops.mixed_quant_sparse_flash_mla(
+            q,
+            ori_kv=swa_cache,
+            cmp_kv=cmp_cache,
+            ori_sparse_indices=ori_indices,
+            cmp_sparse_indices=cmp_indices,
+            ori_block_table=ori_bt,
+            cmp_block_table=cmp_bt,
+            cu_seqlens_q=plan["query_start_loc"],
+            seqused_ori_kv=None,
+            seqused_cmp_kv=None,
+            ori_topk_length=ori_lengths,
+            cmp_topk_length=cmp_lengths,
+            sinks=attn.attn_sink.detach().float().contiguous(),
+            metadata=smla_meta,
+            quant_mode=1,
+            softmax_scale=attn.softmax_scale,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            return_softmax_lse=False,
+        )
+        self._apply_rotary(attn, result, cos, sin, inverse=True)
+        if not plan["hidden_slice_ok"]:
+            scattered = result.new_zeros((hidden_states.shape[0], result.shape[1], result.shape[2]))
+            scattered.index_copy_(0, plan["hidden_ids"], result)
+            result = scattered
+        return self._project_output(attn, result, hidden_states, metadata, projected=output)
+
     def _forward_tree(self, attn, hidden_states, metadata, output):
         import os
         from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import (
@@ -905,8 +1133,10 @@ class AscendDSAV41Impl:
         from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
         from vllm_ascend.worker.v2.spec_decode.tree.node_pool import node_workspace
 
-        if getattr(attn, "packed_cache_ops", None) is not None or getattr(attn, "enable_dsa_cp", False):
-            raise NotImplementedError("V4.1 tree verification requires A3 BF16 caches and local queries")
+        if getattr(attn, "enable_dsa_cp", False):
+            raise NotImplementedError("V4.1 tree verification requires local queries (DSA CP unsupported)")
+        if getattr(attn, "packed_cache_ops", None) is not None:
+            return self._forward_tree_a5(attn, hidden_states, metadata, output)
         plan = chain_pack._build_plan(hidden_states.shape[0], hidden_states.device)
         workspace = node_workspace(self, plan)
         shared = plan["query_metadata"]
@@ -1155,9 +1385,43 @@ class AscendDSAV41Impl:
                 o_proj_input = hidden_states.new_zeros((hidden_states.shape[0], attn.n_local_heads, attn.head_dim))
                 projector._forward_o_proj(o_proj_input, output)
             return output
-        metadata = self._get_layer_metadata(forward_context.attn_metadata)
         if chain_layout_active():
+            from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+            mixed = (chain_pack._LAYOUT or {}).get("mixed_batch")
+            if mixed is not None:
+                output.zero_()
+                for phase_idx, phase in ((1, mixed.prefill), (0, mixed.decode)):
+                    if phase.num_reqs == 0:
+                        continue
+                    phase_meta = self._get_layer_metadata(forward_context.attn_metadata, tree_phase=phase_idx)
+                    phase_hidden = hidden_states.index_select(0, phase.token_indices)
+                    phase_out = torch.empty_like(phase_hidden)
+                    if phase.prefilling:
+                        with chain_pack.linear_prefill_scope():
+                            q, qr, prepared_indexer = self._prepare_inputs_and_caches(
+                                attn, phase_hidden, phase_meta, forward_context.attn_metadata
+                            )
+                            num_tokens = phase_meta.swa.num_actual_tokens
+                            if num_tokens:
+                                pos = phase_meta.positions[:num_tokens]
+                                cos, sin = phase_meta.rope(attn.rotary_emb.layername, num_tokens)
+                                compressed_indices = self._select_sparse_indices(
+                                    attn, phase_hidden, qr, pos, cos, sin, phase_meta, prepared_indexer
+                                )
+                                attn_out = self._forward_attention(attn, q, phase_meta, compressed_indices)
+                                AscendDSAV41Impl._apply_rotary(attn, attn_out, cos, sin, inverse=True)
+                            else:
+                                heads = attn.n_heads if getattr(attn, "enable_dsa_cp", False) else attn.n_local_heads
+                                attn_out = phase_hidden.new_empty((0, heads, attn.head_dim))
+                            self._project_output(attn, attn_out, phase_hidden, phase_meta, projected=phase_out)
+                    else:
+                        self._forward_tree(attn, phase_hidden, phase_meta, phase_out)
+                    output.index_copy_(0, phase.token_indices, phase_out)
+                return output
+            metadata = self._get_layer_metadata(forward_context.attn_metadata)
             return self._forward_tree(attn, hidden_states, metadata, output)
+        metadata = self._get_layer_metadata(forward_context.attn_metadata)
         q, qr, prepared_indexer = self._prepare_inputs_and_caches(
             attn, hidden_states, metadata, forward_context.attn_metadata
         )
@@ -1242,7 +1506,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_causal_swa_indices = torch.empty((max_tokens, 1, window_size), dtype=torch.int32, device=device)
             self._a5_causal_swa_lengths = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
             self._a5_smla_metadata = torch.empty(V41_METADATA_BUFFER_SIZE, dtype=torch.int32, device=device)
-            self._a5_smla_length_rows = torch.empty((max_tokens, 1), dtype=torch.int32, device=device)
+            self._a5_smla_length_rows = torch.zeros((max_tokens, 1), dtype=torch.int32, device=device)
         else:
             self._a5_causal_swa_indices = None
             self._a5_causal_swa_lengths = None
@@ -1276,6 +1540,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         # FULL warmup/capture so producers and consumer waits share one graph.
         self._device_metadata_in_graph = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
+        self._tree_phase_builders: tuple["AscendDSAV41MetadataBuilder", "AscendDSAV41MetadataBuilder"] | None = None
 
     @classmethod
     def get_cudagraph_support(
@@ -1386,6 +1651,61 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             num_prefill_tokens=num_prefill_tokens,
         )
 
+    def _build_mixed_tree_metadata(self, common_prefix_len, common_attn_metadata, mixed, fast_build, kwargs):
+        from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import linear_prefill_scope
+
+        self._device_metadata_tasks = ()
+        if self._tree_phase_builders is None:
+            self._tree_phase_builders = tuple(
+                AscendDSAV41MetadataBuilder(
+                    self.kv_cache_spec,
+                    self.layer_names,
+                    self.vllm_config,
+                    self.device,
+                    build_query_metadata=self._build_query_metadata,
+                    build_compressor_metadata=self._build_compressor_metadata,
+                )
+                for _ in range(2)
+            )
+            for b in self._tree_phase_builders:
+                if self._c2_full_source_rope is not None:
+                    b._c2_full_source_rope = self._c2_full_source_rope
+
+        shared = kwargs.get("common_v41_metadata")
+        batch_shared = kwargs.get("common_v41_batch_metadata")
+        shared_phases = shared.setdefault("tree_phase_shared", ({}, {})) if isinstance(shared, dict) else ({}, {})
+        batch_phases = (
+            batch_shared.setdefault("tree_phase_batch", ({}, {}))
+            if isinstance(batch_shared, dict)
+            else ({}, {})
+        )
+        results: list[AscendDSAV41Metadata | None] = []
+        for idx, phase in enumerate((mixed.decode, mixed.prefill)):
+            if phase.num_reqs == 0:
+                results.append(None)
+                continue
+            phase_common = phase.common_metadata(common_attn_metadata)
+            phase_kwargs = dict(kwargs)
+            phase_kwargs["tree_phase_build"] = True
+            phase_kwargs["num_actual_reqs"] = phase.num_reqs
+            phase_kwargs["common_v41_metadata"] = shared_phases[idx]
+            phase_kwargs["common_v41_batch_metadata"] = batch_phases[idx]
+            builder = self._tree_phase_builders[idx]
+            builder._device_metadata_enabled = self._device_metadata_enabled
+            builder._device_metadata_in_graph = self._device_metadata_in_graph
+            if self._c2_full_source_rope is not None:
+                builder._c2_full_source_rope = self._c2_full_source_rope
+            if phase.prefilling:
+                with linear_prefill_scope():
+                    meta = builder.build(common_prefix_len, phase_common, fast_build=fast_build, **phase_kwargs)
+            else:
+                meta = builder.build(common_prefix_len, phase_common, fast_build=fast_build, **phase_kwargs)
+            self._device_metadata_tasks = (*self._device_metadata_tasks, *builder.take_device_metadata_tasks())
+            results.append(meta)
+        primary = results[0] if results[0] is not None else results[1]
+        assert primary is not None
+        return replace(primary, tree_phases=(results[0], results[1]))
+
     def build(
         self,
         common_prefix_len,
@@ -1393,6 +1713,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         fast_build=False,
         **kwargs,
     ):
+        if not kwargs.pop("tree_phase_build", False):
+            from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+            mixed = (chain_pack._LAYOUT or {}).get("mixed_batch")
+            if mixed is not None:
+                return self._build_mixed_tree_metadata(
+                    common_prefix_len, common_attn_metadata, mixed, fast_build, kwargs
+                )
         self._device_metadata_tasks = ()
         spec = self.kv_cache_spec
         common = common_attn_metadata
@@ -1644,8 +1972,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         smla_metadata = None
         qli_metadata = None
 
+        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack as _tree_cp
+
+        _pure_tree_decode = (
+            _tree_cp._LAYOUT is not None
+            and not _tree_cp._LAYOUT.get("mixed_batch")
+            and (not kwargs.get("for_capture", False) or bool(_tree_cp._LAYOUT.get("a5_precapture", False)))
+        )
+
         if (
-            self._build_query_metadata
+            not _pure_tree_decode
+            and self._build_query_metadata
             and self._uses_a5_packed_cache
             and cache_kind == "swa"
             and self._a5_smla_metadata is not None
@@ -1670,6 +2007,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                     layout_kv="PA_BBND",
                     has_ori_kv=True,
                     has_cmp_kv=True,
+                    split_kv=False,
                 )
                 self._a5_smla_metadata.copy_(value)
 
@@ -1681,13 +2019,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 build_a5_smla_metadata,
             )
 
-        from vllm_ascend.worker.v2.spec_decode.tree import chain_pack as _tree_cp
-
-        _pure_tree_decode = (
-            _tree_cp._LAYOUT is not None
-            and not _tree_cp._LAYOUT.get("mixed_batch")
-            and not kwargs.get("for_capture", False)
-        )
         if (
             not _pure_tree_decode
             and self._build_query_metadata

@@ -263,6 +263,163 @@ class DeepseekV41Indexer(nn.Module):
             cache[candidate_key] = blocks
         return merge_tree_indexer_topk(plan, ratio, selected, query, scale, weights, history, nodes, table)
 
+    def select_tree_a5(
+        self,
+        hidden,
+        qr,
+        cos,
+        sin,
+        idx_caches,
+        table,
+        alloc,
+        cmp_table_width,
+        role,
+        topology,
+        plan,
+    ):
+        """A5 MXFP4 prefix-only QLI/QSLI (mask_mode=0) + emitting private-ancestor Top-K."""
+        from vllm_ascend.ops import packaged_attention as ops
+        from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import merge_a5_tree_indexer_topk
+        from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
+            build_a5_tree_cmp_short_indices,
+        )
+
+        ratio = self.compress_ratio
+        if self.index_topk != 512 or ratio not in (1, 2):
+            raise ValueError("A5 V4.1 tree verification requires C1/C2 and Top-512")
+
+        cache = plan["query_metadata"]
+        if plan["max_kv"] // ratio <= self.index_topk:
+            key = ("a5_short", ratio, cmp_table_width, alloc.lane_stride, alloc.storage_block_size)
+            if key not in cache:
+                cache[key] = build_a5_tree_cmp_short_indices(
+                    plan,
+                    cmp_table_width,
+                    alloc.lane_stride,
+                    alloc.storage_block_size,
+                    ratio,
+                    topk=self.index_topk,
+                )
+            return cache[key]
+
+        k_cache, s_cache, folded_cache = idx_caches
+        query = self.project_query(qr)
+        self.apply_query_rope(query, cos, sin)
+        weights = self.project_weights(hidden).float().contiguous()
+        q_quant, q_scale = self.quantize_query(query)
+        q_scale_22 = q_scale.unflatten(-1, (2, 2)).contiguous()
+
+        n_req = plan["n_req"]
+        cu_q = plan["query_start_loc"][: n_req + 1].int().contiguous()
+        seqused_k = (plan["prefix_lens"][:n_req] // ratio).clamp_min(1).to(torch.int32).contiguous()
+        idx_bt = table[:n_req].contiguous()
+
+        candidate_key = ("a5_candidates", topology.candidate_source_layer_id)
+        use_qsli = bool(role.uses_candidate_filter and folded_cache is not None and candidate_key in cache)
+        if use_qsli:
+            cand_indices, cand_lengths = cache[candidate_key]
+            qsli_meta = ops.quant_sparse_lightning_indexer_metadata(
+                cand_lengths,
+                cu_seqlens_q=cu_q,
+                seqused_k=seqused_k,
+                cmp_residual_k=None,
+                batch_size=n_req,
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                num_heads_q=self.n_heads,
+                num_heads_k=1,
+                head_dim=self.width,
+                topk=self.index_topk,
+                quant_mode=1,
+                candidate_block_size=topology.candidate_block_size,
+                mask_mode=0,
+                cmp_ratio=ratio,
+                layout_q="TND",
+                layout_k="PA_BBND",
+            )
+            prefix_indices, prefix_scores = ops.quant_sparse_lightning_indexer(
+                q_quant,
+                folded_cache.squeeze(2),
+                weights,
+                q_scale_22,
+                cand_indices,
+                cand_lengths,
+                self.index_topk,
+                1,
+                topology.candidate_block_size,
+                cu_seqlens_q=cu_q,
+                seqused_k=seqused_k,
+                cmp_residual_k=None,
+                block_table=idx_bt,
+                metadata=qsli_meta,
+                max_seqlen_q=-1,
+                mask_mode=0,
+                cmp_ratio=ratio,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                return_value=True,
+            )
+        else:
+            cand_blocks = topology.candidate_topk_blocks if role.is_candidate_source else -1
+            cand_bs = topology.candidate_block_size if role.is_candidate_source else -1
+            qli_meta = ops.quant_lightning_indexer_metadata(
+                cu_seqlens_q=cu_q,
+                seqused_k=seqused_k,
+                cmp_residual_k=None,
+                batch_size=n_req,
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                num_heads_q=self.n_heads,
+                num_heads_k=1,
+                head_dim=self.width,
+                topk=self.index_topk,
+                mask_mode=0,
+                cmp_ratio=ratio,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                candidate_topk_blocks=cand_blocks,
+                candidate_block_size=cand_bs,
+            )
+            prefix_indices, prefix_scores, cand_out, cand_len = ops.quant_lightning_indexer(
+                q_quant,
+                k_cache,
+                weights,
+                q_scale_22,
+                s_cache.unflatten(-1, (2, 2)),
+                self.index_topk,
+                1,
+                candidate_topk_blocks=cand_blocks,
+                candidate_block_size=cand_bs,
+                cu_seqlens_q=cu_q,
+                seqused_k=seqused_k,
+                cmp_residual_k=None,
+                block_table=idx_bt,
+                metadata=qli_meta,
+                max_seqlen_q=-1,
+                mask_mode=0,
+                cmp_ratio=ratio,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                return_value=True,
+            )
+            if role.is_candidate_source:
+                cache[candidate_key] = (cand_out, cand_len)
+
+        return merge_a5_tree_indexer_topk(
+            plan,
+            ratio,
+            cmp_table_width,
+            alloc,
+            prefix_indices,
+            prefix_scores,
+            q_quant,
+            q_scale,
+            weights,
+            k_cache,
+            s_cache,
+            topk=self.index_topk,
+        )
+
     def select_projected(
         self,
         query,

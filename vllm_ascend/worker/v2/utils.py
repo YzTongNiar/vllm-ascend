@@ -80,6 +80,8 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         component = kv_cache[component_id]
                     # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if isinstance(component, torch.Tensor) and component.numel() > 0:
+                        if num_blocks > 0 and component.shape[0] > num_blocks and component.shape[0] % num_blocks != 0:
+                            component = component[:num_blocks]
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:

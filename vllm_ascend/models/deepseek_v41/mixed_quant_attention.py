@@ -232,7 +232,12 @@ def run_a5_indexer(
     )
 
 
-def build_smla_metadata(length_rows: torch.Tensor, cu_seqlens_q: torch.Tensor) -> torch.Tensor:
+def build_smla_metadata(
+    length_rows: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    *,
+    split_kv: bool = False,
+) -> torch.Tensor:
     """Build the fixed A5 mixed-quant SMLA launch metadata."""
     return ops.mixed_quant_sparse_flash_mla_metadata(
         length_rows,
@@ -246,6 +251,7 @@ def build_smla_metadata(length_rows: torch.Tensor, cu_seqlens_q: torch.Tensor) -
         layout_kv="PA_BBND",
         has_ori_kv=True,
         has_cmp_kv=True,
+        split_kv=split_kv,
     )
 
 

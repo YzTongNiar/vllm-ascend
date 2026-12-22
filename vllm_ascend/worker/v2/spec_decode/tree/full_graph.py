@@ -24,6 +24,15 @@ from vllm_ascend.worker.v2.spec_decode.tree.metrics import TreeGraphStats
 logger = init_logger(__name__)
 
 
+def _a5_tree_capacity(raw_cap: int, max_model_len: int) -> int:
+    """Bucket A5 DSV4.1 tree prefix capacity into its 3 exact indexer regimes."""
+    if raw_cap <= 512:
+        return 512
+    if raw_cap <= 1024:
+        return 1024
+    return max(int(max_model_len), 2048)
+
+
 class PrefixStaging:
     """Reuse pinned prefix inputs only after their asynchronous H2D completes.
 
@@ -56,12 +65,31 @@ class PrefixStaging:
 class GraphMetadata:
     """Clone mutable metadata tensors once, retaining aliases and source paths."""
 
-    def __init__(self, metadata):
+    _STATIC_FIELDS = frozenset(
+        ("full_compress_cos", "full_compress_sin", "hadamard", "full_cos", "full_sin", "cos_cache", "sin_cache")
+    )
+    _A5_UNUSED_FIELDS = frozenset(
+        (
+            "slot_mapping",
+            "flat_slot_mapping",
+            "ori_sparse_indices",
+            "ori_topk_length",
+            "seq_lens",
+            "cache_seq_lens",
+            "cmp_residual",
+            "is_prefilling",
+            "query_start_loc",
+            "positions",
+        )
+    )
+
+    def __init__(self, metadata, *, skip_fields=()):
         self.copies = []
         memo = {}
+        ignored = self._STATIC_FIELDS | frozenset(skip_fields)
 
         def clone(value, path=(), name=""):
-            if name in ("full_compress_cos", "full_compress_sin", "hadamard", "full_cos", "full_sin", "cos_cache", "sin_cache"):
+            if name in ignored:
                 return value
             if isinstance(value, torch.Tensor):
                 key = (value.data_ptr(), tuple(value.shape), tuple(value.stride()), value.dtype, value.device)
@@ -90,10 +118,25 @@ class GraphMetadata:
             value = metadata
             for key in path:
                 value = getattr(value, key) if is_dataclass(value) else value[key]
-            if value.shape != destination.shape or value.dtype != destination.dtype:
+            if value is None:
+                continue
+            if value.dtype != destination.dtype:
                 raise RuntimeError(f"Tree FULL metadata shape changed at {path}")
-            if value.data_ptr() != destination.data_ptr():
-                destination.copy_(value)
+            if value.shape == destination.shape:
+                if value.data_ptr() != destination.data_ptr():
+                    destination.copy_(value)
+            elif (
+                len(value.shape) == len(destination.shape)
+                and len(value.shape) >= 1
+                and value.shape[1:] == destination.shape[1:]
+                and value.shape[0] < destination.shape[0]
+            ):
+                # Padded DP rank: live metadata carries fewer active rows than
+                # the captured FULL gear; copy active prefix and zero the tail.
+                destination[: value.shape[0]].copy_(value)
+                destination[value.shape[0] :].zero_()
+            else:
+                raise RuntimeError(f"Tree FULL metadata shape changed at {path}")
 
 
 class GraphNodeCommit:
@@ -154,11 +197,54 @@ class GraphNodeCommit:
         (self.direct_desc,) = cp._upload_metadata(
             prefixes.device, (direct_records, torch.int64, (len(direct_records), 10)), host_buffers=plan["host_uploads"]
         )
+        a5_records = []
+        qsl_cpu = plan["req_cu"]
+        for cache, alloc, table, ratio in plan.get("a5_scratch_records", []):
+            step_ratio = ratio or 1
+            size = cache.element_size()
+            row_bytes = prod(cache.shape[2:]) * size
+            rows = cache.shape[1]
+            for req in range(plan["n_req"]):
+                a5_records.append(
+                    (
+                        cache.data_ptr(),
+                        cache.stride(1) * size,
+                        row_bytes,
+                        rows,
+                        table.data_ptr(),
+                        table.shape[1],
+                        step_ratio,
+                        cache.stride(0) * size,
+                        req,
+                        alloc.req_pages_cpu[req],
+                        alloc.req_lane_offsets_cpu[req],
+                        qsl_cpu[req],
+                    )
+                )
+        (self.a5_direct_desc,) = cp._upload_metadata(
+            prefixes.device, (a5_records, torch.int64, (len(a5_records), 12)), host_buffers=plan["host_uploads"]
+        )
+        self.a5_folded_jobs = [
+            (
+                k_cache,
+                s_cache,
+                folded_cache,
+                table,
+                ratio or 1,
+                torch.full((plan["n_req"] * plan["max_q"], 2), -1, dtype=torch.int32, device=prefixes.device),
+            )
+            for k_cache, s_cache, folded_cache, table, ratio in plan.get("a5_folded_records", [])
+        ]
         self.max_rows = max_rows
         self.update_descriptors = update_commit_descriptors
 
     def commit_direct(self, winner, active):
-        from vllm_ascend.ops.triton.spec_decode.tree.node_commit import commit_node_rows_direct
+        from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+        from vllm_ascend.ops.triton.spec_decode.tree.node_commit import (
+            build_accepted_index_slots_kernel,
+            commit_node_rows_direct,
+            commit_packed_scratch_rows_direct,
+        )
 
         plan = self.plan
         jobs = self.direct_desc.shape[0]
@@ -172,6 +258,32 @@ class GraphNodeCommit:
                 active,
                 plan["max_q"],
             )
+        a5_jobs = self.a5_direct_desc.shape[0]
+        if a5_jobs:
+            commit_packed_scratch_rows_direct[(a5_jobs,)](
+                self.a5_direct_desc,
+                plan["ancestors"],
+                plan["depths"],
+                plan["start"],
+                winner,
+                active,
+                plan["max_q"],
+            )
+        for k_cache, s_cache, folded_cache, table, ratio, slots_buf in self.a5_folded_jobs:
+            build_accepted_index_slots_kernel[(slots_buf.shape[0],)](
+                plan["ancestors"],
+                plan["depths"],
+                plan["start"],
+                winner,
+                active,
+                table,
+                slots_buf,
+                table.shape[1],
+                ROWS=k_cache.shape[1],
+                RATIO=ratio,
+                MAX_Q=plan["max_q"],
+            )
+            fold_indexer_cache_rows((k_cache, s_cache), folded_cache, slots_buf)
 
     def freeze(self, winner, active):
         from vllm_ascend.ops.triton.spec_decode.tree.node_commit import freeze_node_pages
@@ -226,7 +338,8 @@ class TreeTargetGraph:
         self.pool, self.stream = pool, stream
         self.stats = stats if stats is not None else TreeGraphStats()
         self.metadata = GraphMetadata(
-            {"attention": runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
+            {"attention": runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])},
+            skip_fields=GraphMetadata._A5_UNUSED_FIELDS if int(layout.get("a5_scratch_base", 0)) > 0 else (),
         )
         # Index outputs share the attention metadata views and are produced
         # inside the target graph; copying their old contents is unnecessary.
@@ -242,8 +355,15 @@ class TreeTargetGraph:
             self.topology.copies = [(p, t) for p, t in self.topology.copies if p != ("qsl",)]
         self.layout = {**layout, **self.topology.value, "graph_capacity": capacity, "graph_workspaces": {}}
         self.layout.pop("prefix_source", None)
-        self.prefixes = torch.empty(len(layout["start_cpu"]), dtype=torch.int32, device=runner.device)
-        self.prefix_staging = PrefixStaging(len(layout["start_cpu"]), runner.device)
+        self.layout.pop("a5_precapture", None)
+        self.num_reqs = len(layout["start_cpu"])
+        self.width = (
+            desc.num_tokens // self.num_reqs
+            if self.num_reqs > 0 and desc.num_tokens % self.num_reqs == 0
+            else 0
+        )
+        self.prefixes = torch.empty(self.num_reqs, dtype=torch.int32, device=runner.device)
+        self.prefix_staging = PrefixStaging(self.num_reqs, runner.device)
         self._refresh_prefixes(layout)
         self.layout["graph_prefixes"] = self.prefixes
         self.layout["full_graph"] = self
@@ -251,11 +371,16 @@ class TreeTargetGraph:
         self.query_graphs = {}
         self.replays = 0
         n = desc.num_tokens
+        num_tokens_across_dp = (
+            torch.full((runner.dp_size,), n, dtype=torch.int32, device="cpu")
+            if getattr(runner, "dp_size", 1) > 1
+            else None
+        )
         model = ModelWithContext(runner.model)
         inputs = dict(
             input_ids=runner.input_buffers.input_ids[:n],
             positions=runner.input_buffers.positions[:n],
-            **runner.model_state.prepare_dummy_inputs(len(layout["start_cpu"]), n),
+            **runner.model_state.prepare_dummy_inputs(self.num_reqs, n),
         )
 
         def forward():
@@ -270,6 +395,7 @@ class TreeTargetGraph:
                     runner.vllm_config,
                     num_tokens=n,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                    num_tokens_across_dp=num_tokens_across_dp,
                     slot_mapping=None,
                     is_padding=runner.input_buffers.is_padding[:n],
                 ),
@@ -319,18 +445,46 @@ class TreeTargetGraph:
 
     def _refresh_prefixes(self, layout):
         source = layout.get("prefix_source")
+        cap_reqs = getattr(self, "num_reqs", self.prefixes.shape[0])
+        n_real = len(layout["start_cpu"])
         if source is None:
-            self.prefix_staging.upload(self.prefixes, layout["start_cpu"])
+            values = layout["start_cpu"]
+            if n_real < cap_reqs:
+                values = list(values) + [0] * (cap_reqs - n_real)
+            self.prefix_staging.upload(self.prefixes, values)
             return
         counts, rows = source
-        if rows.shape != self.prefixes.shape or counts.device != self.prefixes.device or rows.device != counts.device:
+        if (
+            len(rows.shape) != 1
+            or rows.shape[0] != n_real
+            or n_real > cap_reqs
+            or counts.device != self.prefixes.device
+            or rows.device != counts.device
+        ):
             raise RuntimeError("Invalid FULL tree device prefix source")
         # Main stream after post-update. Keep this address stable through
         # target replay and the corresponding accepted-state graph.
-        torch.index_select(counts, 0, rows, out=self.prefixes)
+        if n_real == cap_reqs:
+            torch.index_select(counts, 0, rows, out=self.prefixes)
+        else:
+            torch.index_select(counts, 0, rows, out=self.prefixes[:n_real])
+            self.prefixes[n_real:].zero_()
 
     def _stage_target(self, layout):
-        self.topology.update({key: layout[key] for key in self.topology.value})
+        cap_reqs = getattr(self, "num_reqs", self.prefixes.shape[0])
+        n_real = len(layout["start_cpu"])
+        if n_real == cap_reqs:
+            self.topology.update({key: layout[key] for key in self.topology.value})
+        elif 0 < n_real < cap_reqs:
+            topo = self.topology.value
+            topo["parents"][:n_real].copy_(layout["parents"])
+            topo["parents"][n_real:].zero_()
+            topo["depths"][:n_real].copy_(layout["depths"])
+            topo["depths"][n_real:].zero_()
+            topo["num_nodes"][:n_real].copy_(layout["num_nodes"])
+            topo["num_nodes"][n_real:].zero_()
+        else:
+            raise RuntimeError(f"Tree FULL request count {n_real} exceeds captured gear {cap_reqs}")
         self.metadata.update(
             {"attention": self.runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
         )
@@ -483,7 +637,9 @@ class TreePostGraph:
             self.nodes.descriptors,
             self.nodes.enabled,
             self.nodes.direct_desc,
+            self.nodes.a5_direct_desc,
             self.nodes.staging,
+            *(slots_buf for *_, slots_buf in self.nodes.a5_folded_jobs),
         ]
         retained.extend(self.compactor._binding_scratch.values())
         target.stats.set_workspace_bytes("post", id(self), target.stats.tensor_bytes(retained))
@@ -504,10 +660,18 @@ class TreePostGraph:
 
     def replay(self, idx_mapping, acceptance):
         n = self.num_reqs
-        self.compactor._idx[:n].copy_(idx_mapping[:n])
-        self.compactor._path[:n].copy_(acceptance.path_node_ids)
-        self.compactor._active[:n].copy_(acceptance.active)
-        self.endpoint.copy_(acceptance.endpoint_node)
+        n_real = acceptance.path_node_ids.shape[0]
+        if n_real > n:
+            raise RuntimeError(f"TreePostGraph replay reqs {n_real} > captured {n}")
+        self.compactor._idx[:n_real].copy_(idx_mapping[:n_real])
+        self.compactor._path[:n_real].copy_(acceptance.path_node_ids)
+        self.compactor._active[:n_real].copy_(acceptance.active)
+        self.endpoint[:n_real].copy_(acceptance.endpoint_node)
+        if n_real < n:
+            self.compactor._idx[n_real:n].zero_()
+            self.compactor._path[n_real:n].fill_(-1)
+            self.compactor._active[n_real:n].fill_(False)
+            self.endpoint[n_real:n].zero_()
         self.graph.replay()
         self.replays += 1
         self.target.stats.record_replay("post")
@@ -526,9 +690,194 @@ class TreeFullGraphManager:
         self.pool = torch.npu.graph_pool_handle()
         self.stream = torch.npu.Stream(device=runner.device)
 
+    def precapture_a5(
+        self,
+        model_state,
+        input_buffers,
+        block_tables,
+        attn_groups,
+        kv_cache_config,
+        full_descs,
+        *,
+        pcp_manager=None,
+    ):
+        """Lockstep-capture A5 DSV4.1 tree target FULL graphs across all DP ranks."""
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.v1.worker.gpu import cudagraph_utils
+
+        from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendTreeSpeculator
+
+        runner = self.runner
+        speculator = getattr(runner, "speculator", None)
+        if not (isinstance(speculator, AscendTreeSpeculator) and speculator.packed_dsv4_verify()):
+            return
+        if not any(
+            getattr(b, "_uses_a5_packed_cache", False)
+            for groups in attn_groups
+            for g in groups
+            for b in getattr(g, "metadata_builders", ())
+        ):
+            return
+        torch.npu.synchronize()
+        scratch_base = int(getattr(kv_cache_config, "num_blocks", 0))
+        if scratch_base <= 0:
+            return
+        width = int(speculator.tree_shape.target_query_len)
+        max_depth = int(speculator.num_speculative_steps)
+        pwidth = int(runner.req_states.tree_parents.shape[1])
+        max_len = int(runner.model_config.max_model_len)
+        capacities = [512]
+        if max_len > 512:
+            capacities.append(1024)
+        if max_len > 1024:
+            capacities.append(_a5_tree_capacity(max_len, max_len))
+
+        target_descs = [
+            d
+            for d in full_descs
+            if d.cg_mode == CUDAGraphMode.FULL
+            and d.num_reqs is not None
+            and d.num_reqs > 0
+            and d.num_tokens == d.num_reqs * width
+            and d.num_active_loras == 0
+            and d.num_ubatches == 1
+        ]
+        if not target_descs:
+            return
+
+        metadata = getattr(model_state, "device_metadata", None)
+        saved_layout, saved_plan = cp._LAYOUT, cp._PLAN
+        captured = 0
+        try:
+            for desc in target_descs:
+                n_req = desc.num_reqs
+                n = desc.num_tokens
+                parents = torch.zeros((n_req, pwidth), dtype=torch.int32, device=runner.device)
+                depths = torch.ones((n_req, pwidth), dtype=torch.int32, device=runner.device)
+                num_nodes = torch.full((n_req,), pwidth, dtype=torch.int32, device=runner.device)
+                qsl_cpu = [i * width for i in range(n_req + 1)]
+                qsl = torch.tensor(qsl_cpu, dtype=torch.int32, device=runner.device)
+                for cap in capacities:
+                    key = ("a5_precaptured", n_req, n, cap)
+                    if key in self.graphs:
+                        continue
+                    dummy_start = 0 if cap <= 512 else 64
+                    dummy_layout = {
+                        "parents": parents,
+                        "depths": depths,
+                        "num_nodes": num_nodes,
+                        "qsl": qsl,
+                        "plan": None,
+                        "qsl_cpu": qsl_cpu,
+                        "start_cpu": [dummy_start] * n_req,
+                        "max_depth": max_depth,
+                        "host_tables": {},
+                        "hidden_slice_ok": True,
+                        "a5_scratch_base": scratch_base,
+                        "a5_precapture": True,
+                        "o4_fixed_qsl": True,
+                        "o6_private_safe": False,
+                    }
+                    cp._LAYOUT, cp._PLAN = dummy_layout, None
+                    attn_state = cudagraph_utils.prepare_inputs_to_capture(
+                        n_req,
+                        n,
+                        model_state,
+                        input_buffers,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        full_cudagraph=True,
+                        max_query_len=width,
+                        pcp_manager=pcp_manager,
+                    )
+                    model_state.attn_metadata = attn_state.attn_metadata
+                    input_buffers.is_padding.fill_(True)
+                    target = TreeTargetGraph(
+                        runner, desc, cap, dummy_layout, pool=self.pool, stream=self.stream, stats=self.stats
+                    )
+                    target.plan["committed"] = True
+                    self.graphs[key] = target
+                    captured += 1
+                    cp._LAYOUT = cp._PLAN = None
+                    if metadata is not None:
+                        metadata.finish()
+        finally:
+            cp._LAYOUT, cp._PLAN = saved_layout, saved_plan
+            if metadata is not None:
+                metadata.finish()
+            torch.npu.synchronize()
+        logger.info(
+            "Pre-captured %d A5 DSV4 tree FULL target graphs (reqs=%s, capacities=%s)",
+            captured,
+            [d.num_reqs for d in target_descs],
+            capacities,
+        )
+
+    def _run_eager_fallback(self, desc, layout):
+        from vllm.config import set_current_vllm_config
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.forward_context import set_forward_context
+
+        from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
+
+        runner = self.runner
+        n = desc.num_tokens
+        num_tokens_across_dp = (
+            torch.full((runner.dp_size,), n, dtype=torch.int32, device="cpu")
+            if getattr(runner, "dp_size", 1) > 1
+            else None
+        )
+        model = ModelWithContext(runner.model)
+        inputs = dict(
+            input_ids=runner.input_buffers.input_ids[:n],
+            positions=runner.input_buffers.positions[:n],
+            **runner.model_state.prepare_dummy_inputs(len(layout["start_cpu"]), n),
+        )
+        with (
+            set_current_vllm_config(runner.vllm_config),
+            set_forward_context(
+                runner.model_state.attn_metadata,
+                runner.vllm_config,
+                num_tokens=n,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                num_tokens_across_dp=num_tokens_across_dp,
+                slot_mapping=None,
+                is_padding=runner.input_buffers.is_padding[:n],
+            ),
+        ):
+            return model(**inputs)
+
     def run(self, desc):
         layout = cp._LAYOUT
-        capacity = triton.next_power_of_2(max(layout["start_cpu"]) + layout["max_depth"] + 1)
+        raw_cap = max(layout["start_cpu"]) + layout["max_depth"] + 1
+        is_a5 = int(layout.get("a5_scratch_base", 0)) > 0
+        if is_a5:
+            capacity = _a5_tree_capacity(raw_cap, self.runner.model_config.max_model_len)
+            qsl_cpu = layout["qsl_cpu"]
+            n_real = len(qsl_cpu) - 1
+            w = (
+                desc.num_tokens // desc.num_reqs
+                if (desc.num_reqs is not None and desc.num_reqs > 0 and desc.num_tokens % desc.num_reqs == 0)
+                else 0
+            )
+            if w > 0 and 0 < n_real <= desc.num_reqs and all(qsl_cpu[i] == i * w for i in range(n_real + 1)):
+                a5_key = ("a5_precaptured", desc.num_reqs, desc.num_tokens, capacity)
+                target = self.graphs.get(a5_key)
+                if target is not None:
+                    self.stats.record_lookup("target", True)
+                    return target.replay(layout)
+            if getattr(self.runner, "dp_size", 1) > 1:
+                self.stats.record_lookup("target", False)
+                logger.warning_once(
+                    "[tree_full_graph] A5 DP>1 miss for desc=%r qsl=%s cap=%s; falling back to 1-pass eager",
+                    desc,
+                    qsl_cpu,
+                    capacity,
+                )
+                return self._run_eager_fallback(desc, layout)
+        else:
+            capacity = triton.next_power_of_2(raw_cap)
         # Exact boundaries cover short final trees without reusing a graph
         # whose Python loop bounds or request layout differ.
         from vllm_ascend import envs
@@ -558,6 +907,12 @@ class TreeFullGraphManager:
         target = self.graphs.get(key)
         self.stats.record_lookup("target", target is not None)
         if target is None:
+            if getattr(self.runner, "dp_size", 1) > 1:
+                logger.warning_once(
+                    "[tree_full_graph] DP>1 lazy capture disabled for desc=%r; falling back to 1-pass eager",
+                    desc,
+                )
+                return self._run_eager_fallback(desc, layout)
             target = TreeTargetGraph(
                 self.runner, desc, capacity, layout, pool=self.pool, stream=self.stream, stats=self.stats
             )

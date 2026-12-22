@@ -279,6 +279,8 @@ def _build_plan(num_tokens: int, device) -> dict | None:
         "query_metadata": {},
         "node_kv": {},
         "node_records": [],
+        "a5_scratch_records": [],
+        "a5_folded_records": [],
         "c2_rings": {},
         "committed": False,
     }
@@ -434,6 +436,108 @@ def _unique_node_records(records):
             yield cache, nodes, table, fresh, ratio
 
 
+def register_a5_scratch_commit(cache, alloc, block_table, ratio, *, cache_group_key):
+    """Register an A5 packed cache plane whose tree rows live in tail scratch pages."""
+    plan = _registration_plan()
+    if ratio not in (0, 1, 2) or cache.ndim < 3 or min(cache.shape) <= 0:
+        raise ValueError("Expected an A5 V4.1 cache plane and ratio 0, 1 or 2")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[1] == 0
+        or block_table.shape[0] < plan["n_req"]
+        or block_table.dtype != torch.int32
+        or block_table.device != cache.device
+        or not block_table.is_contiguous()
+    ):
+        raise ValueError("Expected a contiguous INT32 device block table")
+    key = _commit_key(cache, ratio)
+    groups = plan.setdefault("a5_cache_groups", {}).setdefault(key, set())
+    host_tables = _LAYOUT.get("host_tables") or {}
+    group_id = id(host_tables[cache_group_key][0]) if cache_group_key in host_tables else cache_group_key
+    if group_id in groups:
+        return
+    plan["a5_scratch_records"].append((cache, alloc, block_table[: plan["n_req"]], ratio))
+    groups.add(group_id)
+
+
+def register_a5_folded_commit(k_cache, s_cache, folded_cache, block_table, ratio):
+    """Register post-commit 8-row folded indexer refresh for candidate source layers."""
+    plan = _registration_plan()
+    key = _commit_key(folded_cache, ratio)
+    seen = plan.setdefault("a5_folded_keys", set())
+    if key in seen:
+        return
+    plan["a5_folded_records"].append((k_cache, s_cache, folded_cache, block_table[: plan["n_req"]], ratio))
+    seen.add(key)
+
+
+def commit_a5_scratch_and_folded(plan, winner, active):
+    """Eagerly copy accepted A5 scratch rows to history and refresh folded indexers."""
+    from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+    from vllm_ascend.ops.triton.spec_decode.tree.node_commit import (
+        build_accepted_index_slots_kernel,
+        commit_packed_scratch_rows_direct,
+    )
+
+    records = plan.get("a5_scratch_records", [])
+    if records:
+        qsl_cpu = plan["req_cu"]
+        desc_rows = []
+        for cache, alloc, table, ratio in records:
+            step_ratio = ratio or 1
+            size = cache.element_size()
+            row_bytes = prod(cache.shape[2:]) * size
+            rows = cache.shape[1]
+            for req in range(plan["n_req"]):
+                desc_rows.append(
+                    (
+                        cache.data_ptr(),
+                        cache.stride(1) * size,
+                        row_bytes,
+                        rows,
+                        table.data_ptr(),
+                        table.shape[1],
+                        step_ratio,
+                        cache.stride(0) * size,
+                        req,
+                        alloc.req_pages_cpu[req],
+                        alloc.req_lane_offsets_cpu[req],
+                        qsl_cpu[req],
+                    )
+                )
+        (desc,) = _upload_metadata(
+            winner.device,
+            (desc_rows, torch.int64, (len(desc_rows), 12)),
+            host_buffers=plan["host_uploads"],
+        )
+        commit_packed_scratch_rows_direct[(desc.shape[0],)](
+            desc,
+            plan["ancestors"],
+            plan["depths"],
+            plan["start"],
+            winner,
+            active,
+            plan["max_q"],
+        )
+    folded = plan.get("a5_folded_records", [])
+    for k_cache, s_cache, folded_cache, table, ratio in folded:
+        slots_buf = torch.full((plan["n_req"] * plan["max_q"], 2), -1, dtype=torch.int32, device=winner.device)
+        build_accepted_index_slots_kernel[(slots_buf.shape[0],)](
+            plan["ancestors"],
+            plan["depths"],
+            plan["start"],
+            winner,
+            active,
+            table,
+            slots_buf,
+            table.shape[1],
+            ROWS=k_cache.shape[1],
+            RATIO=ratio or 1,
+            MAX_Q=plan["max_q"],
+        )
+        fold_indexer_cache_rows((k_cache, s_cache), folded_cache, slots_buf)
+
+
 def register_c2_ring_commit(compressor, ring_block_ids):
     """Retain this source's private projection buffer until winner commitment.
 
@@ -496,6 +600,7 @@ def prepare_winner(acceptance: TreeAcceptance):
     rings = prepare_c2_ring_commits(plan, acceptance.path_node_ids, acceptance.active)
     plan["prepared"] = pages
     plan["prepared_rings"] = rings
+    plan["a5_winner"] = (winner, acceptance.active)
     return pages
 
 
@@ -512,9 +617,16 @@ def commit_winner(prepared):
     ):
         raise RuntimeError("Missing/unfinalized tree plan or duplicate commitment")
     commit_nodes(prepared)
+    a5_winner = _PLAN.pop("a5_winner", None)
+    if a5_winner is not None and (_PLAN.get("a5_scratch_records") or _PLAN.get("a5_folded_records")):
+        commit_a5_scratch_and_folded(_PLAN, *a5_winner)
     commit_c2_rings(_PLAN["prepared_rings"])
     _PLAN["committed"] = True
     del _PLAN["prepared"]
     del _PLAN["prepared_rings"]
     _PLAN["node_records"].clear()
+    if "a5_scratch_records" in _PLAN:
+        _PLAN["a5_scratch_records"].clear()
+    if "a5_folded_records" in _PLAN:
+        _PLAN["a5_folded_records"].clear()
     _PLAN["c2_rings"].clear()

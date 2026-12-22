@@ -358,9 +358,10 @@ class NPUModelRunner(GPUModelRunner):
             from vllm_ascend.worker.v2.spec_decode.tree.commit import TreeCommitCoordinator
             from vllm_ascend.worker.v2.spec_decode.tree.kv_project import TreeKvCompact
 
-            if isinstance(self.model_state, AscendMambaHybridModelState):
-                # Model loading resets the target width to K+1. GDN's uniform
-                # FULL capture must use root+budget before graph gears are built.
+            if isinstance(self.model_state, AscendMambaHybridModelState) or self.speculator.packed_dsv4_verify():
+                # Model loading resets the target width to K+1. Uniform FULL
+                # capture (GDN and DSV4.1) must use root+budget before graph
+                # gears are built and before DP dummy_run aligns uniform lengths.
                 self.decode_query_len = self.speculator.tree_shape.target_query_len
             self.tree_kv_compact = TreeKvCompact(self)
             self.speculator.tree_kv_compact = self.tree_kv_compact
@@ -1347,7 +1348,7 @@ class NPUModelRunner(GPUModelRunner):
             builder = self.speculator.tree_builder
             selected = builder.num_selected_nodes if builder is not None else 0
             hidden_slice_ok = 0 <= selected < self.speculator.tree_shape.target_query_len and all(
-                int(query_cu_cpu[i + 1]) - int(query_cu_cpu[i]) - 1 <= selected for i in range(n_req)
+                int(query_cu_cpu[i + 1]) - int(query_cu_cpu[i]) - 1 <= selected for i in range(len(request_rows))
             )
             self.tree_verification_plan = set_tree_chain_layout(
                 parents,
@@ -1364,7 +1365,11 @@ class NPUModelRunner(GPUModelRunner):
                 ),
                 hidden_slice_ok=hidden_slice_ok,
             )
-            self.tree_verification_plan["graph_requested"] = batch_desc.cg_mode == CUDAGraphMode.FULL
+            self.tree_verification_plan["a5_scratch_base"] = int(self.kv_cache_config.num_blocks)
+            self.tree_verification_plan["graph_requested"] = batch_desc.cg_mode in (
+                CUDAGraphMode.FULL,
+                CUDAGraphMode.FULL_DECODE_ONLY,
+            )
             from vllm_ascend import envs as tree_envs
 
             # No adaptive reallocation or mixed-batch reindexing. The device

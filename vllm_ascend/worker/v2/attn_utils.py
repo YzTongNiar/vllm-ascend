@@ -1688,11 +1688,14 @@ def _reshape_kv_cache_v2(
                 continue
 
             if layer_name in layer_tuple_strides:
-                # Same view construction as model_runner_v1
+                # Same view construction as model_runner_v1; preserve any tail
+                # scratch pages reserved beyond kv_cache_config.num_blocks.
                 block_stride = layer_tuple_strides[layer_name]
+                raw_tensor = kv_cache_raw_tensors[layer_name]
+                total_blocks = raw_tensor.numel() // block_stride
                 initial_offset = 0
                 kv_cache_shape = group.backend.get_kv_cache_shape(
-                    kv_cache_config.num_blocks,
+                    total_blocks,
                     get_storage_block_size(kv_cache_spec),
                     kv_cache_spec.num_kv_heads,
                     kv_cache_spec.head_size,
@@ -1706,7 +1709,7 @@ def _reshape_kv_cache_v2(
                     initial_offset = source_spec.unpadded_page_size_bytes
                     kv_cache_shape_list.append(
                         group.backend.get_kv_cache_shape(
-                            kv_cache_config.num_blocks,
+                            total_blocks,
                             get_storage_block_size(kv_cache_spec),
                             kv_cache_spec.num_kv_heads,
                             kv_cache_spec.scale_dim,
