@@ -6,6 +6,7 @@ until the accepted branch is frozen and committed on device.
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from math import prod
 from types import SimpleNamespace
@@ -18,6 +19,11 @@ from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 _LAYOUT: dict | None = None
 _PLAN: dict | None = None
 _KV_STACK: list[list[torch.Tensor]] = []
+
+
+def _arch_opt_enabled() -> bool:
+    """A5 tree staging experiment, read at use time for AB/BA runs."""
+    return os.environ.get("VLLM_ASCEND_TREE_A5_ARCH", "1") == "1"
 
 
 class TreeHostMetadata:
@@ -151,17 +157,20 @@ def set_tree_chain_layout(
     max_depth,
     host_tables,
     hidden_slice_ok=False,
+    full_graph=None,
 ) -> dict:
     global _LAYOUT, _PLAN
     if _PLAN is not None and not _PLAN.get("committed", False):
         raise RuntimeError("Previous tree verification was not committed")
-    # The runner owns this round. Snapshot device inputs because proposal and
-    # metadata buffers can reuse their addresses before the next verification.
+    # Only a confirmed pre-capture hit can borrow the current batch. Replay
+    # stages it into gear-owned storage before proposal can recycle inputs.
+    # Eager, mixed and missing gears still need a round-owned snapshot.
+    borrow = full_graph is not None and _arch_opt_enabled()
     _LAYOUT = dict(
-        parents=parents.clone(),
-        num_nodes=num_nodes.clone(),
-        depths=depths.clone(),
-        qsl=query_start_loc.clone(),
+        parents=parents if borrow else parents.clone(),
+        num_nodes=num_nodes if borrow else num_nodes.clone(),
+        depths=depths if borrow else depths.clone(),
+        qsl=query_start_loc if borrow else query_start_loc.clone(),
         plan=None,
         qsl_cpu=[int(value) for value in query_start_loc_cpu],
         start_cpu=[int(value) for value in start_pos_cpu],
@@ -169,6 +178,8 @@ def set_tree_chain_layout(
         host_tables=host_tables,
         hidden_slice_ok=bool(hidden_slice_ok),
     )
+    if borrow:
+        _LAYOUT["precaptured_target"] = full_graph
     _PLAN = None
     return _LAYOUT
 

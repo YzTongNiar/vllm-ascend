@@ -10,7 +10,11 @@ from vllm_ascend.worker.v2.spec_decode.tree.scoring import (
     DominoScorer,
     IndependentScorer,
     MarkovScorer,
+    _op_b_enabled,
 )
+
+
+_MAX_FUSED_WIDTH = 16
 
 
 @dataclass
@@ -156,11 +160,30 @@ class TreeBuilder:
         if tokens.shape[-1] != child_width:
             raise ValueError("tree scorer returned mismatched score/token candidate widths")
         live = 1 if child_depth == 1 else width
-        parent_scores = state.path_scores.gather(1, state.frontier)
-        candidate_count = scores.shape[-1]
-        valid = (torch.arange(width, device=scores.device) < live).unsqueeze(-1).expand(width, candidate_count)
-        flat = (parent_scores.unsqueeze(-1) + scores).masked_fill(~valid[None], float("-inf")).reshape(r, -1)
-        selected = flat.argsort(dim=-1, descending=True, stable=True)[:, :width].clone()
+        fast = type(self.scorer) is MarkovScorer and _op_b_enabled() and child_width == width
+        if fast and not self.keep_origin_chain and scores.device.type == "npu" and width <= _MAX_FUSED_WIDTH:
+            from vllm_ascend.ops.triton.spec_decode.tree.expand import expand_tree_layer_triton
+
+            selection = self._selection_buf[:r, :width]
+            expand_tree_layer_triton(
+                scores, tokens, state.path_scores, state.frontier, state.tokens, state.depths, state.parents,
+                selection, live, state.num_nodes, child_depth, use_strided=True,
+            )
+            start = state.num_nodes + 1
+            return self._node_arange[start : start + width].unsqueeze(0).expand(r, -1), selection
+        candidate_count = child_width
+        if fast:
+            # The root supplies exactly width candidates. Stable sorting
+            # ranks even its -inf entries ahead of all masked parent rows.
+            parent_scores = state.path_scores.gather(1, state.frontier[:, :live])
+            flat = (parent_scores.unsqueeze(-1) + scores[:, :live]).reshape(r, -1)
+            tokens = tokens[:, :live]
+            selected = flat.argsort(dim=-1, descending=True, stable=True)[:, :width]
+        else:
+            parent_scores = state.path_scores.gather(1, state.frontier)
+            valid = (torch.arange(width, device=scores.device) < live).unsqueeze(-1).expand(width, candidate_count)
+            flat = (parent_scores.unsqueeze(-1) + scores).masked_fill(~valid[None], float("-inf")).reshape(r, -1)
+            selected = flat.argsort(dim=-1, descending=True, stable=True)[:, :width].clone()
         if self.keep_origin_chain:
             present = (selected == origin_candidate[:, None]).any(-1)
             selected[:, -1] = torch.where(present, selected[:, -1], origin_candidate)
@@ -196,10 +219,15 @@ class TreeBuilder:
             self._frontier_buf[:r, :width],
             width,
         )
-        state.tokens.fill_(-1)
-        state.depths.zero_()
-        state.parents.zero_()
-        state.path_scores.zero_()
+        if type(self.scorer) is MarkovScorer and _op_b_enabled():
+            # Every pool slot is overwritten before use. Only the root has
+            # a live score when expansion begins.
+            state.path_scores[:, :1].zero_()
+        else:
+            state.tokens.fill_(-1)
+            state.depths.zero_()
+            state.parents.zero_()
+            state.path_scores.zero_()
         state.frontier.zero_()
         ctx = self.scorer.prepare(
             state,

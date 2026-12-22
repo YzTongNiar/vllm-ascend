@@ -137,6 +137,7 @@ from vllm_ascend.worker.v2.utils import (
     torch_cuda_wrapper,
 )
 
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -1313,6 +1314,7 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch.slot_positions = self.input_buffers.slot_positions[:num_tokens_after_padding]
 
         from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import (
+            _arch_opt_enabled,
             clear_tree_chain_layout,
             set_tree_chain_layout,
         )
@@ -1350,26 +1352,39 @@ class NPUModelRunner(GPUModelRunner):
             hidden_slice_ok = 0 <= selected < self.speculator.tree_shape.target_query_len and all(
                 int(query_cu_cpu[i + 1]) - int(query_cu_cpu[i]) - 1 <= selected for i in range(len(request_rows))
             )
+            graph_requested = batch_desc.cg_mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY)
+            # A pre-captured target already owns its cache bindings. Reuse
+            # the batch-ordered CPU gather and skip the Python page mirror.
+            full_graph = None
+            if graph_requested and mixed is None and not adaptive_verification_active and _arch_opt_enabled():
+                manager = getattr(self.cudagraph_manager, "tree_full_graph_manager", None)
+                if manager is not None and manager.a5_width is not None:
+                    full_graph = manager.lookup_a5(
+                        batch_desc,
+                        query_cu_cpu,
+                        int(num_computed_tokens_np.max()) + self.speculator.num_speculative_steps + 1,
+                    )
+            if full_graph is None:
+                starts = self.req_states.num_computed_tokens_np[idx_mapping_np[request_rows]]
+                host_tables = self.tree_host_metadata.snapshot(
+                    [input_batch.req_ids[i] for i in request_rows], self.block_tables, self.kv_cache_config
+                )
+            else:
+                starts, host_tables = num_computed_tokens_np, {}
             self.tree_verification_plan = set_tree_chain_layout(
                 parents,
                 counts,
                 depths,
                 query_cu,
                 query_start_loc_cpu=query_cu_cpu,
-                start_pos_cpu=self.req_states.num_computed_tokens_np[idx_mapping_np[request_rows]],
+                start_pos_cpu=starts,
                 max_depth=self.speculator.num_speculative_steps,
-                host_tables=self.tree_host_metadata.snapshot(
-                    [input_batch.req_ids[i] for i in request_rows],
-                    self.block_tables,
-                    self.kv_cache_config,
-                ),
+                full_graph=full_graph,
+                host_tables=host_tables,
                 hidden_slice_ok=hidden_slice_ok,
             )
             self.tree_verification_plan["a5_scratch_base"] = int(self.kv_cache_config.num_blocks)
-            self.tree_verification_plan["graph_requested"] = batch_desc.cg_mode in (
-                CUDAGraphMode.FULL,
-                CUDAGraphMode.FULL_DECODE_ONLY,
-            )
+            self.tree_verification_plan["graph_requested"] = graph_requested
             from vllm_ascend import envs as tree_envs
 
             # No adaptive reallocation or mixed-batch reindexing. The device

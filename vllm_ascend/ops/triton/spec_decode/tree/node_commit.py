@@ -20,12 +20,18 @@ per job instead of once per row chunk. The per-row selection and copy rules
 are unchanged.
 """
 
+import os
+
 from vllm.triton_utils import tl, triton
 
 # Byte-vector width for the row copies (one row is copied in slices of this
 # many bytes; small so the copy tiles stay out of the unified buffer hot
 # path).
 BYTE_BLOCK = 512
+
+
+def _op_a_enabled() -> bool:
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_A", "1") == "1"
 
 
 @triton.jit
@@ -231,7 +237,7 @@ def commit_packed_scratch_rows_direct(
 
 
 @triton.jit
-def build_accepted_index_slots_kernel(
+def _build_accepted_index_slots_kernel(
     Ancestors,
     Depths,
     Starts,
@@ -268,3 +274,56 @@ def build_accepted_index_slots_kernel(
                             out_row = row_of.to(tl.int32)
     tl.store(OutSlots + idx * 2, out_page)
     tl.store(OutSlots + idx * 2 + 1, out_row)
+
+
+@triton.jit
+def _accepted_request_slots(
+    Ancestors,
+    Depths,
+    Starts,
+    Winners,
+    Active,
+    Table,
+    OutSlots,
+    TABLE_WIDTH,
+    ROWS: tl.constexpr,
+    RATIO: tl.constexpr,
+    MAX_Q: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    depth = tl.arange(0, BLOCK)
+    active = tl.load(Active + req).to(tl.int1)
+    winner = tl.where(active, tl.load(Winners + req), 0).to(tl.int32)
+    last = tl.load(Depths + winner).to(tl.int32)
+    valid = active & (depth < MAX_Q) & (depth <= last)
+    index = winner * MAX_Q + tl.where(valid, depth, 0)
+    chosen = tl.load(Ancestors + index, valid, other=-1).to(tl.int32)
+    end = tl.load(Starts + tl.where(chosen >= 0, chosen, 0)).to(tl.int32) + depth + 1
+    pos = end // RATIO - 1
+    col = pos // ROWS
+    emit = (chosen >= 0) & (end % RATIO == 0) & (pos >= 0) & (col < TABLE_WIDTH)
+    page = tl.load(Table + tl.where(emit, req * TABLE_WIDTH + col, 0), emit, other=0)
+    out = OutSlots + (req * MAX_Q + tl.where(depth < MAX_Q, depth, 0)) * 2
+    tl.store(out, tl.where(page > 0, page, -1), depth < MAX_Q)
+    tl.store(out + 1, tl.where(page > 0, pos % ROWS, -1), depth < MAX_Q)
+
+
+class _AcceptedSlotsLauncher:
+    def __getitem__(self, grid):
+        def launch(
+            Ancestors, Depths, Starts, Winners, Active, Table, OutSlots, TABLE_WIDTH, ROWS, RATIO, MAX_Q, **kwargs
+        ):
+            args = (Ancestors, Depths, Starts, Winners, Active, Table, OutSlots, TABLE_WIDTH, ROWS, RATIO, MAX_Q)
+            if _op_a_enabled() and grid == (OutSlots.shape[0],) and OutSlots.shape[0] % MAX_Q == 0:
+                return _accepted_request_slots[(grid[0] // MAX_Q,)](
+                    *args, BLOCK=triton.next_power_of_2(MAX_Q), **kwargs
+                )
+            return _build_accepted_index_slots_kernel[grid](*args, **kwargs)
+
+        return launch
+
+
+# Both eager and full-graph callers use kernel[grid](...). Dispatch when
+# launched, even if a benchmark retains the same bound launch function.
+build_accepted_index_slots_kernel = _AcceptedSlotsLauncher()

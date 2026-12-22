@@ -111,7 +111,19 @@ def expand_tree_layer_triton(
     live: int,
     num_nodes: int,
     child_depth: int,
+    *,
+    use_strided: bool = False,
 ) -> None:
+    if use_strided:
+        # The stable vector kernel consumes zero-stride broadcast views and
+        # writes picks directly, without staging a selection round trip.
+        from vllm_ascend.ops.triton.spec_decode.tree.fused_layout import expand_tree_level_fast
+
+        return expand_tree_level_fast(
+            top_scores, cand_ids, path_scores, frontier, tokens, depths, parents,
+            selection_scratch, live, num_nodes, child_depth,
+        )
+
     # Inputs may be views; outputs share scratch storage (do not contiguous).
     ts = top_scores.contiguous()
     cids = cand_ids.contiguous()

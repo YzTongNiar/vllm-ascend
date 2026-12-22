@@ -15,6 +15,10 @@ def greedy_tree_reject_kernel(
     num_accepted_ptr,
     endpoint_ptr,
     active_ptr,
+    query_cu_ptr,
+    nodes_ptr,
+    chunked_ptr,
+    rejected_ptr,
     num_reqs,
     budget,
     spec_len,
@@ -24,6 +28,7 @@ def greedy_tree_reject_kernel(
     stride_sampled_r,
     stride_path_r,
     BLOCK_OUT: tl.constexpr,
+    FUSE_COUNTS: tl.constexpr,
 ):
     # One request per program. Dynamic loops terminate as soon as a branch
     # rejects or its sibling list ends; they do not unroll budget * depth.
@@ -31,11 +36,24 @@ def greedy_tree_reject_kernel(
     if req >= num_reqs:
         return
     columns = tl.arange(0, BLOCK_OUT)
-    tl.store(sampled_ptr + req * stride_sampled_r + columns, -1, columns <= spec_len)
-    tl.store(path_ptr + req * stride_path_r + columns, -1, columns < spec_len)
+    sample_col = tl.where(columns <= spec_len, columns, 0)
+    path_col = tl.where(columns < spec_len, columns, 0)
+    tl.store(sampled_ptr + req * stride_sampled_r + sample_col, -1, columns <= spec_len)
+    tl.store(path_ptr + req * stride_path_r + path_col, -1, columns < spec_len)
     start = tl.load(logits_cu_ptr + req).to(tl.int64)
-    verified = tl.load(verified_nodes_ptr + req)
-    alive = tl.load(active_ptr + req) != 0
+    if FUSE_COUNTS:
+        # Same root exclusion and truncation as TreeLayout.verified_node_counts.
+        logits = tl.load(logits_cu_ptr + req + 1).to(tl.int64) - start
+        queries = tl.load(query_cu_ptr + req + 1) - tl.load(query_cu_ptr + req)
+        nodes = tl.load(nodes_ptr + req).to(tl.int32)
+        limit = tl.minimum(queries.to(tl.int32), logits.to(tl.int32)) - 1
+        verified = tl.maximum(0, tl.minimum(budget, tl.minimum(nodes, limit)))
+        active = (tl.load(chunked_ptr + req) == 0) & (logits > 0) & (queries > 0)
+        tl.store(active_ptr + req, active)
+        alive = active
+    else:
+        verified = tl.load(verified_nodes_ptr + req)
+        alive = tl.load(active_ptr + req) != 0
     current = tl.full((), 0, tl.int64)
     accepted = tl.full((), 0, tl.int32)
     sampled = tl.full((), 0, tl.int32)
@@ -64,6 +82,8 @@ def greedy_tree_reject_kernel(
     tl.store(num_sampled_ptr + req, sampled)
     tl.store(num_accepted_ptr + req, accepted)
     tl.store(endpoint_ptr + req, current)
+    if FUSE_COUNTS:
+        tl.store(rejected_ptr + req, tl.where(active, logits - sampled, 0))
 
 
 def greedy_tree_reject_triton(
@@ -79,7 +99,10 @@ def greedy_tree_reject_triton(
     num_accepted,
     endpoint_node,
     active,
+    *,
+    counts=None,
 ) -> None:
+    query_cu, nodes, chunked, rejected = counts if counts is not None else (None,) * 4
     num_reqs, budget = tokens.shape
     spec_len = path_out.shape[1]
     greedy_tree_reject_kernel[(max(num_reqs, 1),)](
@@ -95,6 +118,10 @@ def greedy_tree_reject_triton(
         num_accepted,
         endpoint_node,
         active,
+        query_cu,
+        nodes,
+        chunked,
+        rejected,
         num_reqs,
         budget,
         spec_len,
@@ -104,4 +131,5 @@ def greedy_tree_reject_triton(
         sampled_token_ids.stride(0),
         path_out.stride(0),
         triton.next_power_of_2(spec_len + 1),
+        counts is not None,
     )

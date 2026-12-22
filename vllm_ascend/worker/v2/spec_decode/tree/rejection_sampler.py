@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import torch
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -12,13 +14,19 @@ from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeLayout
 _PAD_TOKEN_ID = -1
 
 
+def _op_b_enabled():
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_B", "1") == "1"
+
+
 def greedy_tree_reject(
     tree: TreeLayout,
     target_token_ids: torch.Tensor,
     cu_num_logits: torch.Tensor,
-    verified_nodes: torch.Tensor,
+    verified_nodes: torch.Tensor | None,
     sampled_token_ids: torch.Tensor,
     acceptance: TreeAcceptance,
+    *,
+    counts=None,
 ) -> None:
     """Verify flat target argmax IDs, writing the supplied device result buffers.
 
@@ -42,6 +50,7 @@ def greedy_tree_reject(
             acceptance.num_accepted,
             acceptance.endpoint_node,
             acceptance.active,
+            counts=counts,
         )
     else:
         greedy_tree_reject_torch(tree, target_token_ids, cu_num_logits, verified_nodes, sampled_token_ids, acceptance)
@@ -167,14 +176,20 @@ class TreeRejectionSampler(RejectionSampler):
             buf.active[:num_reqs],
         )
         cu = input_batch.cu_num_logits[: num_reqs + 1]
-        num_logits = cu[1:] - cu[:-1]
         query_cu = input_batch.query_start_loc[: num_reqs + 1]
         is_chunked = (
             input_batch.seq_lens[:num_reqs]
             < self.sampler.req_states.prefill_len.gpu[input_batch.idx_mapping[:num_reqs]]
         )
-        acceptance.active.copy_(~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1]))
-        verified_nodes = tree.verified_node_counts(query_cu, cu)
+        counts = None
+        if _op_b_enabled() and logits.device.type == "npu":
+            num_rejected = torch.empty_like(acceptance.num_sampled)
+            counts = (query_cu.contiguous(), tree.num_nodes.contiguous(), is_chunked.contiguous(), num_rejected)
+            verified_nodes = None
+        else:
+            num_logits = cu[1:] - cu[:-1]
+            acceptance.active.copy_(~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1]))
+            verified_nodes = tree.verified_node_counts(query_cu, cu)
         sampled = self._sampled_buf[:num_reqs]
         sampling_states = getattr(self.sampler, "sampling_states", None)
         temperatures = (
@@ -197,8 +212,9 @@ class TreeRejectionSampler(RejectionSampler):
             )
         else:
             target_token_ids = logits.argmax(dim=-1)
-        greedy_tree_reject(tree, target_token_ids, cu, verified_nodes, sampled, acceptance)
-        num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
+        greedy_tree_reject(tree, target_token_ids, cu, verified_nodes, sampled, acceptance, counts=counts)
+        if counts is None:
+            num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
         self.acceptance = acceptance
         self.path_node_ids = acceptance.path_node_ids
         input_batch.path_node_ids = acceptance.path_node_ids

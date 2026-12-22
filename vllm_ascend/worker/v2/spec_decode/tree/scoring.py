@@ -1,5 +1,6 @@
 """Model scoring adapters. Device tensors never determine host control flow."""
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -9,9 +10,12 @@ import torch.nn.functional as F
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
 
 
+def _op_b_enabled():
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_B", "1") == "1"
+
+
 def select_candidates(logits, width, *, keep_origin_chain=False):
     """Full-vocabulary normalized edge scores; IDs remain in the input vocab."""
-    import os
     mode = os.getenv("VLLM_TREE_P1_SCORE_MODE", "off")
     if mode != "off" and logits.device.type == "npu":
         from vllm_ascend.ops.triton.spec_decode.tree.fused_tree_ops import (
@@ -88,9 +92,14 @@ class MarkovScorer(IndependentScorer):
         self.model = model
 
     def prepare(self, state, logits, roots, hidden, *, keep_origin_chain=False, candidate_ids=None):
+        if self.model is None and _op_b_enabled():
+            # Without a correction head every depth is independent.
+            return super().prepare(state, logits, roots, hidden, keep_origin_chain=keep_origin_chain)
         return MarkovContext(logits, roots.unsqueeze(1))
 
     def score(self, state, ctx, depth_slot, keep_origin_chain):
+        if isinstance(ctx, CandidateLayer):
+            return super().score(state, ctx, depth_slot, keep_origin_chain)
         logits = ctx.logits[:, depth_slot].unsqueeze(1)
         if self.model is not None:
             emb = self.model.markov_embed(ctx.frontier_tokens)
@@ -102,6 +111,8 @@ class MarkovScorer(IndependentScorer):
         return CandidateLayer(scores, ids, origin)
 
     def update(self, state, ctx, num_added):
+        if isinstance(ctx, CandidateLayer):
+            return
         ctx.frontier_tokens = state.tokens[:, state.num_nodes : state.num_nodes + num_added]
 
 

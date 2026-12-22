@@ -186,6 +186,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self._dsv4_commit_aux = None
         self._dsv4_commit_hidden = None
         self._dsv4_chunk_prefix_len = None
+        self._single_draft_build = False
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
             self.max_num_reqs * self.num_query_per_req,
@@ -338,6 +339,8 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     target_attn_groups,
                 )
                 self._install_dspark_all_group_context_kv(kv_cache_config)
+                # V4.1 does not capture a draft metadata update. The Ascend
+                # graph manager refreshes RoPE/slots before each FULL replay.
                 self.supports_decode_metadata_update = False
             return
         super().set_attn(
@@ -416,6 +419,8 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         # DSpark draft queries always use fixed-width decode. Keep num_prefills == 0
         # so use_cache=True refreshes ACLGraph's persistent RoPE buffers on
         # Replay-1 after target prefill.
+        if getattr(self, "_single_draft_build", False):
+            return self.draft_is_prefilling
         return torch.zeros(self.max_num_reqs, dtype=torch.bool)
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
@@ -545,6 +550,7 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         verification_layout = chain_pack._LAYOUT
         clear_tree_chain_layout()
         self._draft_graph_used = False
+        self._single_draft_build = False
         try:
             acceptance = None if dummy_run else input_batch.tree_acceptance
             if self._dspark_aux_layers and not dummy_run:
@@ -591,6 +597,23 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     sync_state = None
                 seq_np = None
                 plen = self._dsv4_chunk_prefix_len
+                target = (verification_layout or {}).get("full_graph")
+                if (
+                    not dummy_run
+                    and plen is None
+                    and getattr(target, "arch_opt", False)
+                    and chain_pack._arch_opt_enabled()
+                ):
+                    from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+
+                    # DFlashSpeculator.propose discards its first FULL build.
+                    # Only this manager guarantees the second, padded build
+                    # in run_fullgraph. Eager still builds in propose.
+                    self._single_draft_build = (
+                        type(self.query_cudagraph_manager) is DFlashAclGraphManager
+                        and self.query_cudagraph_manager.speculator is self
+                        and hasattr(self, "draft_is_prefilling")
+                    )
                 if plen is not None:
                     seq_np = np.zeros(self.max_num_reqs, dtype=np.int32)
                     sl_np = getattr(self.input_buffers, "seq_lens_np", None)
@@ -668,6 +691,9 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
                     return out
             return tokens
         finally:
+            if self._single_draft_build:
+                self.supports_decode_metadata_update = False
+                self._single_draft_build = False
             self._dsv4_chunk_prefix_len = None
 
     def _prepare_graph_replay(
@@ -683,6 +709,10 @@ class AscendTreeSpeculator(AscendDFlashSpeculator):
         self._store_hidden_states(input_batch.num_tokens, last_hidden_states, aux_hidden_states)
         self.prepare_context_anchor(input_batch.num_reqs, input_batch.query_start_loc, num_rejected)
         self._precompute_context_kv(0, input_batch.num_tokens, dummy_run)
+        if self._single_draft_build:
+            # This callback only runs after FULL dispatch. Suppress the
+            # upstream duplicate for this call, never during graph capture.
+            self.supports_decode_metadata_update = True
         # In-place-updatable draft backends (FA3) refresh their device inputs
         # here: with supports_decode_metadata_update the core speculator
         # skips the eager draft metadata rebuild in FULL graph mode, and the

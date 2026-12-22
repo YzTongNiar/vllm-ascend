@@ -8,6 +8,7 @@ before running the compressor, indexer and sparse-attention operators without
 moving cache or scheduler knowledge back into the model.
 """
 
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -56,6 +57,76 @@ from vllm_ascend.worker.device_metadata import (
 from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import chain_layout_active
 
 V41_METADATA_BUFFER_SIZE = 1024
+
+
+def _op_b_enabled():
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_B", "1") == "1"
+
+
+def _a5_table_key(table, n_req):
+    # Different scheduler groups can have the same width or share a backing allocation.
+    return table.device, table.data_ptr(), table.dtype, table.shape[1:], table.stride(), n_req
+
+
+def _a5_table_rows(shared, table, n_req):
+    if table.shape[0] == n_req and table.is_contiguous():
+        return table
+    key = ("a5_rows", _a5_table_key(table, n_req))
+    if key not in shared:
+        rows = table[:n_req]
+        shared[key] = table, rows if rows.is_contiguous() else rows.contiguous()
+    return shared[key][1]
+
+
+def _a5_write_slots(plan, workspace, alloc, ratio, enabled):
+    from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import build_a5_scratch_write_slots
+
+    shared = plan["query_metadata"]
+    # The cursor advances per backing storage, including aliased SWA/long
+    # planes. Only the immutable *result* of allocation can be shared.
+    if enabled:
+        key = ("a5_slots", ratio, alloc.storage_block_size, alloc.req_pages_cpu, alloc.req_lane_offsets_cpu)
+        if key in shared:
+            return shared[key]
+    kind = "a5_swa" if ratio == 0 else "a5_long"
+    n, device = plan["n"], plan["start"].device
+    flat = workspace.buffers.acquire(kind + "_flat", (n,), torch.int64, device)
+    coords = workspace.buffers.acquire(kind + "_coords", (n, 2), torch.int32, device)
+    build_a5_scratch_write_slots(plan, alloc, ratio, flat_out=flat, coords_out=coords)
+    if enabled:
+        shared[key] = flat, coords
+    return flat, coords
+
+
+def _a5_verify_table(plan, workspace, table, alloc, kind, enabled):
+    from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import build_a5_verify_block_table
+
+    shared, n_req = plan["query_metadata"], plan["n_req"]
+    if enabled:
+        key = ("a5_bt", _a5_table_key(table, n_req), alloc.req_pages_cpu)
+        if key in shared:
+            return shared[key][1]
+    # Each miss owns a separate acquire through the last read in this plan.
+    buf = workspace.buffers.acquire(kind, (n_req, table.shape[1] + 1), torch.int32, table.device)
+    result = build_a5_verify_block_table(table, alloc, n_req, out=buf)
+    if enabled:
+        shared[key] = table, result
+    return result
+
+
+def _a5_sinks(attn):
+    sink = attn.attn_sink
+    # The model stores a contiguous FP32 parameter. Cache only a detached
+    # alias so in-place weight reloads remain visible even during replay.
+    if sink.dtype != torch.float32 or not sink.is_contiguous():
+        return sink.detach().float().contiguous()
+    cached = getattr(attn, "_a5_sinks_fp32", None)
+    if (
+        cached is None or cached.data_ptr() != sink.data_ptr()
+        or cached.shape != sink.shape or cached.device != sink.device
+    ):
+        cached = attn._a5_sinks_fp32 = sink.detach()
+    return cached
 
 
 @eager_break_during_capture
@@ -834,7 +905,6 @@ class AscendDSAV41Impl:
     def _tree_mla_inputs(plan, workspace, q, slots, lengths, ratio, table, history, nodes,
                          *, use_shared=False, single_sequence=False):
         """Rebase each selected list into PA pages (shared or persistent gather)."""
-        import os
         if os.getenv("VLLM_TREE_P0_SHARED", "1") != "0":
             from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree_p0 import tree_mla_inputs
             return tree_mla_inputs(
@@ -899,11 +969,11 @@ class AscendDSAV41Impl:
     def _tree_long_source_a5(self, attn, hidden, cos, sin, metadata, plan, workspace, scratch_base):
         from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
             allocate_a5_scratch_plane,
-            build_a5_scratch_write_slots,
-            build_a5_verify_block_table,
         )
         from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
 
+        enabled = _op_b_enabled()
+        shared = plan["query_metadata"]
         ratio = self.role.compress_ratio
         n = plan["n"]
         n_req = plan["n_req"]
@@ -917,22 +987,38 @@ class AscendDSAV41Impl:
         )
         if ratio == 2:
             layout = chain_pack._LAYOUT
-            ring_block_ids = metadata.compressor.state.block_table[:n_req, 0].contiguous()
+            ring_table = metadata.compressor.state.block_table
+            if enabled:
+                ring_block_ids = _a5_table_rows(shared, ring_table[:, :1], n_req).view(-1)
+                if "a5_c2_layout" not in shared:
+                    shared["a5_c2_layout"] = (
+                        layout["parents"][:n_req].contiguous(), layout["depths"][:n_req].contiguous()
+                    )
+                parents, depths = shared["a5_c2_layout"]
+            else:
+                ring_block_ids = ring_table[:n_req, 0].contiguous()
+                parents, depths = layout["parents"][:n_req].contiguous(), layout["depths"][:n_req].contiguous()
             x = hidden.float()
             latent, _ = compressor.pool_projected_tree(
                 compressor.wkv(x),
                 compressor.wgate(x),
-                layout["parents"][:n_req].contiguous(),
-                layout["depths"][:n_req].contiguous(),
+                parents,
+                depths,
                 plan["req_ids"],
                 plan["prefix_lens"],
                 ring_block_ids,
                 plan["query_start_loc"],
             )
             chain_pack.register_c2_ring_commit(compressor, ring_block_ids)
-            pos = (plan["start"] + plan["depths"] - 1).clamp_min(0).long()
             full_cos, full_sin = get_full_cos_and_sin_dsa_for_layer(attn.rotary_emb.layername)
-            cos, sin = full_cos.index_select(0, pos), full_sin.index_select(0, pos)
+            rope_key = ("a5_c2_rope", id(full_cos), id(full_sin))
+            if enabled and rope_key in shared:
+                cos, sin = shared[rope_key]
+            else:
+                pos = (plan["start"] + plan["depths"] - 1).clamp_min(0).long()
+                cos, sin = full_cos.index_select(0, pos), full_sin.index_select(0, pos)
+                if enabled:
+                    shared[rope_key] = cos, sin
         else:
             latent = compressor(hidden)
 
@@ -946,9 +1032,7 @@ class AscendDSAV41Impl:
         long_alloc = allocate_a5_scratch_plane(
             plan, long_cache, plane_key, storage_bs, scratch_base=scratch_base
         )
-        flat_slots = workspace.buffers.acquire("a5_long_flat", (n,), torch.int64, hidden.device)
-        coords_2d = workspace.buffers.acquire("a5_long_coords", (n, 2), torch.int32, hidden.device)
-        build_a5_scratch_write_slots(plan, long_alloc, ratio, flat_out=flat_slots, coords_out=coords_2d)
+        flat_slots, coords_2d = _a5_write_slots(plan, workspace, long_alloc, ratio, enabled)
 
         # Quantize & write MXFP4 index K/scale into the same scratch pages (disjoint intra-page offset).
         idx_key = attn.indexer.k_norm(attn.indexer.wk(latent)).view(-1, 1, attn.indexer.width)
@@ -965,8 +1049,9 @@ class AscendDSAV41Impl:
         )
 
         # Register accepted-branch direct byte-copy commits (and post-commit folded refresh if candidate source).
-        long_bt = metadata.attention.block_table[:n_req].contiguous()
-        idx_bt = metadata.indexer.cache.block_table[:n_req].contiguous()
+        long_table, index_table = metadata.attention.block_table, metadata.indexer.cache.block_table
+        long_bt = _a5_table_rows(shared, long_table, n_req) if enabled else long_table[:n_req].contiguous()
+        idx_bt = _a5_table_rows(shared, index_table, n_req) if enabled else index_table[:n_req].contiguous()
         chain_pack.register_a5_scratch_commit(
             long_cache, long_alloc, long_bt, ratio, cache_group_key=self.long_kv_source_prefix
         )
@@ -981,21 +1066,19 @@ class AscendDSAV41Impl:
 
         # Fixed-tail-column verification block table [n_req, W_cmp + 1] in workspace-owned buffer.
         w_cmp = int(metadata.attention.block_table.shape[1])
-        cmp_bt_buf = workspace.buffers.acquire("a5_cmp_bt", (n_req, w_cmp + 1), torch.int32, hidden.device)
-        cmp_bt = build_a5_verify_block_table(metadata.attention.block_table, long_alloc, n_req, out=cmp_bt_buf)
+        cmp_bt = _a5_verify_table(plan, workspace, long_table, long_alloc, "a5_cmp_bt", enabled)
         return long_cache, (k_cache, s_cache, folded_cache), long_alloc, cmp_bt, w_cmp
 
     def _forward_tree_a5(self, attn, hidden_states, metadata, output):
         from vllm_ascend.ops import packaged_attention as packaged_ops
         from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
             allocate_a5_scratch_plane,
-            build_a5_scratch_write_slots,
             build_a5_tree_ori_indices,
-            build_a5_verify_block_table,
         )
         from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
         from vllm_ascend.worker.v2.spec_decode.tree.node_pool import node_workspace
 
+        enabled = _op_b_enabled()
         plan = chain_pack._build_plan(hidden_states.shape[0], hidden_states.device)
         workspace = node_workspace(self, plan)
         shared = plan["query_metadata"]
@@ -1025,24 +1108,22 @@ class AscendDSAV41Impl:
         )
         swa_written = plan.setdefault("a5_written_planes", set())
         if swa_plane_key not in swa_written:
-            flat_slots = workspace.buffers.acquire("a5_swa_flat", (n,), torch.int64, q.device)
-            coords_2d = workspace.buffers.acquire("a5_swa_coords", (n, 2), torch.int32, q.device)
-            build_a5_scratch_write_slots(plan, swa_alloc, 0, flat_out=flat_slots, coords_out=coords_2d)
+            flat_slots, _ = _a5_write_slots(plan, workspace, swa_alloc, 0, enabled)
             attn.packed_cache_ops.write_attention_cache(
                 swa_cache, flat_slots, kv.view(n, attn.head_dim), kind="win"
             )
             chain_pack.register_a5_scratch_commit(
                 swa_cache,
                 swa_alloc,
-                metadata.swa.block_table[:n_req].contiguous(),
+                _a5_table_rows(shared, metadata.swa.block_table, n_req)
+                if enabled else metadata.swa.block_table[:n_req].contiguous(),
                 0,
                 cache_group_key=self.swa_prefix,
             )
             swa_written.add(swa_plane_key)
 
         w_swa = int(metadata.swa.block_table.shape[1])
-        swa_bt_buf = workspace.buffers.acquire("a5_swa_bt", (n_req, w_swa + 1), torch.int32, q.device)
-        ori_bt = build_a5_verify_block_table(metadata.swa.block_table, swa_alloc, n_req, out=swa_bt_buf)
+        ori_bt = _a5_verify_table(plan, workspace, metadata.swa.block_table, swa_alloc, "a5_swa_bt", enabled)
 
         ori_key = ("a5_ori_idx", w_swa, swa_alloc.lane_stride, swa_bs, attn.window_size)
         if ori_key not in shared:
@@ -1102,7 +1183,7 @@ class AscendDSAV41Impl:
             seqused_cmp_kv=None,
             ori_topk_length=ori_lengths,
             cmp_topk_length=cmp_lengths,
-            sinks=attn.attn_sink.detach().float().contiguous(),
+            sinks=_a5_sinks(attn) if enabled else attn.attn_sink.detach().float().contiguous(),
             metadata=smla_meta,
             quant_mode=1,
             softmax_scale=attn.softmax_scale,
@@ -1118,7 +1199,6 @@ class AscendDSAV41Impl:
         return self._project_output(attn, result, hidden_states, metadata, projected=output)
 
     def _forward_tree(self, attn, hidden_states, metadata, output):
-        import os
         from vllm_ascend.ops.triton.spec_decode.tree.dsa_v41_tree import (
             build_tree_swa_indices_triton,
             tree_sparse_flash_mla,

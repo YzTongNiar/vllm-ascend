@@ -11,10 +11,18 @@ prefix winners into chronologically-valid fixed-tail-column logical indices.
 
 from __future__ import annotations
 
+import os
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import A5PlaneScratch
+if TYPE_CHECKING:
+    from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import A5PlaneScratch
+
+
+def _op_a_enabled() -> bool:
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_A", "1") == "1"
 
 
 @triton.jit
@@ -98,7 +106,7 @@ def _gather_dequant_ancestors_kernel(
     safe_col = tl.where(valid, col, 0)
     anc_flat = tl.load(Ancestors + node * ANC_STRIDE + safe_col, mask=valid, other=0).to(tl.int32)
     anc_local = (anc_flat - q_begin).to(tl.int64)
-    row = lane_off + anc_local
+    row = tl.where(valid, lane_off + anc_local, 0)
 
     logical_slot = tl.where(valid, TAIL_BASE + row.to(tl.int32), -1)
     tl.store(OutSlotsPtr + idx, logical_slot)
@@ -115,6 +123,127 @@ def _gather_dequant_ancestors_kernel(
     out_base = idx * 128
     tl.store(OutKPtr + out_base + pairs * 2, lo)
     tl.store(OutKPtr + out_base + pairs * 2 + 1, hi)
+
+
+@triton.jit
+def _decode_pairs(packed, exponent):
+    scale = (exponent.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+    bits = packed.to(tl.int32)
+    return _dequant_e2m1_nibble(bits & 15) * scale, _dequant_e2m1_nibble((bits >> 4) & 15) * scale
+
+
+@triton.jit
+def _score_private_kernel(
+    Starts,
+    Depths,
+    Ancestors,
+    ReqIds,
+    Qsl,
+    Pages,
+    Lanes,
+    Q,
+    QS,
+    Weights,
+    K,
+    KS,
+    Scores,
+    Slots,
+    K_PAGE,
+    K_ROW,
+    S_PAGE,
+    S_ROW,
+    ANC_STRIDE: tl.constexpr,
+    MAX_Q: tl.constexpr,
+    RATIO: tl.constexpr,
+    TAIL_BASE: tl.constexpr,
+    HEADS: tl.constexpr,
+    BA: tl.constexpr,
+    BH: tl.constexpr,
+):
+    node = tl.program_id(0)
+    start = tl.load(Starts + node).to(tl.int32)
+    depth = tl.load(Depths + node).to(tl.int32)
+    req = tl.load(ReqIds + node).to(tl.int32)
+    root = tl.load(Qsl + req).to(tl.int32)
+    page = tl.load(Pages + req).to(tl.int64)
+    lane = tl.load(Lanes + req).to(tl.int32)
+
+    # Only completion tokens emit for C2. Ancestors are flat node IDs,
+    # including the root. Preserve multiplicity just like the gather kernel.
+    a = tl.arange(0, BA)
+    pos = start // RATIO + a
+    col = (pos + 1) * RATIO - 1 - start
+    valid = (a < MAX_Q) & (col >= 0) & (col <= depth) & (col < ANC_STRIDE)
+    flat = tl.load(Ancestors + node * ANC_STRIDE + tl.where(valid, col, 0), valid, other=0).to(tl.int32)
+    row = tl.where(valid, lane + flat - root, 0)
+    out = node * MAX_Q + tl.where(a < MAX_Q, a, 0)
+    tl.store(Slots + out, tl.where(valid, TAIL_BASE + row, -1), a < MAX_Q)
+
+    pair = tl.arange(0, 64)
+    kb = tl.where(valid, page * K_PAGE + row.to(tl.int64) * K_ROW, 0)
+    sb = tl.where(valid, page * S_PAGE + row.to(tl.int64) * S_ROW, 0)
+    k = tl.load(K + kb[:, None] + pair[None, :], valid[:, None], other=0)
+    ks = tl.load(KS + sb[:, None] + (pair // 16)[None, :], valid[:, None], other=0)
+    kl, kh = _decode_pairs(k, ks)
+    # Keep low/high nibbles separate. Each broadcast product is at most
+    # 8 x 4 x 64 FP32 (8 KiB), including the nine-column depth-8 gear
+    # which uses 16 x 2 x 64. No matrix-core precision conversion.
+    scores = tl.full((BA,), 0.0, tl.float32)
+    for first in range(0, HEADS, BH):
+        h = node * HEADS + first + tl.arange(0, BH)
+        q = tl.load(Q + h[:, None] * 64 + pair[None, :])
+        qs = tl.load(QS + h[:, None] * 4 + (pair // 16)[None, :])
+        ql, qh = _decode_pairs(q, qs)
+        w = tl.load(Weights + h).to(tl.float32)
+        dots = tl.sum(kl[:, None, :] * ql[None, :, :] + kh[:, None, :] * qh[None, :, :], axis=2)
+        scores += tl.sum(tl.maximum(dots, 0.0) * w[None, :], axis=1)
+    tl.store(Scores + out, tl.where(valid, scores, -float("inf")), a < MAX_Q)
+
+
+@triton.jit
+def _merge_private_kernel(
+    Starts,
+    PrefixIds,
+    PrefixScores,
+    Slots,
+    Scores,
+    Selected,
+    Lengths,
+    RATIO: tl.constexpr,
+    MAX_Q: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    node = tl.program_id(0)
+    lane = tl.arange(0, TOPK)
+    base = node * TOPK
+    prefix = tl.load(Starts + node).to(tl.int32) // RATIO
+    ids = tl.load(PrefixIds + base + lane).to(tl.int32)
+    values = tl.load(PrefixScores + base + lane).to(tl.float32)
+    valid = (ids >= 0) & (ids < prefix)
+    ids = tl.where(valid, ids, -1)
+    values = tl.where(valid, values, -float("inf"))
+    for a in range(0, MAX_Q):
+        slot = tl.load(Slots + node * MAX_Q + a)
+        if slot >= 0:
+            score = tl.load(Scores + node * MAX_Q + a)
+            low = tl.min(values, axis=0)
+            # Select exactly one minimum even when many lanes are padding.
+            first = tl.min(tl.where(values == low, lane, TOPK), axis=0)
+            replace = (lane == first) & (score > low)
+            values = tl.where(replace, score, values)
+            ids = tl.where(replace, slot, ids)
+
+    live = (ids >= 0).to(tl.int32)
+    length = tl.sum(live, axis=0)
+    tl.store(Lengths + node, length)
+    # MLA consumes the first length entries. Compact even non-trailing
+    # invalid QLI winners, with a unique destination for every padding lane.
+    if length < TOPK:
+        rank = tl.cumsum(live, axis=0)
+        dst = tl.where(live != 0, rank - 1, length + lane - rank)
+        tl.store(Selected + base + dst, ids)
+    else:
+        tl.store(Selected + base + lane, ids)
 
 
 def merge_a5_tree_indexer_topk(
@@ -148,6 +277,63 @@ def merge_a5_tree_indexer_topk(
             torch.full((0, 1, topk), -1, dtype=torch.int32, device=device),
             torch.zeros((0, 1), dtype=torch.int32, device=device),
         )
+
+    if (
+        _op_a_enabled()
+        and topk == 512
+        and ratio in (1, 2)
+        and 0 < max_q <= 16
+        and n_heads % 4 == 0
+        and q_quant.is_contiguous()
+        and q_scale.is_contiguous()
+        and weights.is_contiguous()
+        and prefix_indices.is_contiguous()
+        and prefix_scores.is_contiguous()
+    ):
+        anc_scores = torch.empty((n, max_q), dtype=torch.float32, device=device)
+        anc_slots = torch.empty((n, max_q), dtype=torch.int32, device=device)
+        selected = torch.empty((n, 1, topk), dtype=torch.int32, device=device)
+        lengths = torch.empty((n, 1), dtype=torch.int32, device=device)
+        _score_private_kernel[(n,)](
+            plan["start"],
+            plan["depths"],
+            plan["ancestors"],
+            plan["req_ids"],
+            plan["query_start_loc"],
+            alloc.req_pages,
+            alloc.req_lane_offsets,
+            q_quant,
+            q_scale,
+            weights,
+            k_cache,
+            s_cache,
+            anc_scores,
+            anc_slots,
+            k_cache.stride(0),
+            k_cache.stride(1),
+            s_cache.stride(0),
+            s_cache.stride(1),
+            ANC_STRIDE=plan["ancestors"].shape[1],
+            MAX_Q=max_q,
+            RATIO=ratio,
+            TAIL_BASE=int(table_width) * int(alloc.storage_block_size),
+            HEADS=n_heads,
+            BA=triton.next_power_of_2(max_q),
+            BH=4 if max_q <= 8 else 2,
+        )
+        _merge_private_kernel[(n,)](
+            plan["start"],
+            prefix_indices,
+            prefix_scores,
+            anc_slots,
+            anc_scores,
+            selected,
+            lengths,
+            RATIO=ratio,
+            MAX_Q=max_q,
+            TOPK=topk,
+        )
+        return selected, lengths
 
     # 1. Dequantize MXFP4 query [n, n_heads, 128] FP32 (matches exact QLI quantized Q)
     q_deq = torch.empty((n, n_heads, 128), dtype=torch.float32, device=device)

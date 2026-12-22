@@ -10,6 +10,8 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
+    _a5_table_rows,
+    _op_b_enabled,
     scatter_cache_sk,
 )
 from vllm_ascend.device.device_op import DeviceOperator
@@ -310,16 +312,34 @@ class DeepseekV41Indexer(nn.Module):
         q_scale_22 = q_scale.unflatten(-1, (2, 2)).contiguous()
 
         n_req = plan["n_req"]
-        cu_q = plan["query_start_loc"][: n_req + 1].int().contiguous()
-        seqused_k = (plan["prefix_lens"][:n_req] // ratio).clamp_min(1).to(torch.int32).contiguous()
-        idx_bt = table[:n_req].contiguous()
+        enabled = _op_b_enabled()
+        # Query boundaries and prefix lengths are plan inputs. The table is
+        # independently keyed by the actual scheduler group/view.
+        lengths_key = ("a5_index_lengths", ratio, n_req)
+        if enabled and lengths_key in cache:
+            cu_q, seqused_k = cache[lengths_key]
+        else:
+            cu_q = plan["query_start_loc"][: n_req + 1].int().contiguous()
+            seqused_k = (plan["prefix_lens"][:n_req] // ratio).clamp_min(1).to(torch.int32).contiguous()
+            if enabled:
+                cache[lengths_key] = cu_q, seqused_k
+        idx_bt = _a5_table_rows(cache, table, n_req) if enabled else table[:n_req].contiguous()
 
         candidate_key = ("a5_candidates", topology.candidate_source_layer_id)
         use_qsli = bool(role.uses_candidate_filter and folded_cache is not None and candidate_key in cache)
-        if use_qsli:
-            cand_indices, cand_lengths = cache[candidate_key]
-            qsli_meta = ops.quant_sparse_lightning_indexer_metadata(
-                cand_lengths,
+        cand_blocks = topology.candidate_topk_blocks if role.is_candidate_source else -1
+        cand_bs = topology.candidate_block_size if role.is_candidate_source or use_qsli else -1
+        cand_indices, cand_lengths = cache[candidate_key] if use_qsli else (None, None)
+        if enabled:
+            meta_key = (
+                "a5_index_meta", ratio, n_req, self.n_heads, self.width, self.index_topk,
+                role.is_candidate_source, use_qsli, cand_blocks, cand_bs,
+                cand_lengths.data_ptr() if use_qsli else None,
+            )
+        if enabled and meta_key in cache:
+            index_meta = cache[meta_key][0]
+        else:
+            common = dict(
                 cu_seqlens_q=cu_q,
                 seqused_k=seqused_k,
                 cmp_residual_k=None,
@@ -330,13 +350,21 @@ class DeepseekV41Indexer(nn.Module):
                 num_heads_k=1,
                 head_dim=self.width,
                 topk=self.index_topk,
-                quant_mode=1,
-                candidate_block_size=topology.candidate_block_size,
+                candidate_block_size=cand_bs,
                 mask_mode=0,
                 cmp_ratio=ratio,
                 layout_q="TND",
                 layout_k="PA_BBND",
             )
+            if use_qsli:
+                index_meta = ops.quant_sparse_lightning_indexer_metadata(cand_lengths, quant_mode=1, **common)
+            else:
+                index_meta = ops.quant_lightning_indexer_metadata(candidate_topk_blocks=cand_blocks, **common)
+            if enabled:
+                # Retain the source so its address cannot be recycled within the plan.
+                cache[meta_key] = index_meta, cand_lengths
+
+        if use_qsli:
             prefix_indices, prefix_scores = ops.quant_sparse_lightning_indexer(
                 q_quant,
                 folded_cache.squeeze(2),
@@ -351,7 +379,7 @@ class DeepseekV41Indexer(nn.Module):
                 seqused_k=seqused_k,
                 cmp_residual_k=None,
                 block_table=idx_bt,
-                metadata=qsli_meta,
+                metadata=index_meta,
                 max_seqlen_q=-1,
                 mask_mode=0,
                 cmp_ratio=ratio,
@@ -360,26 +388,6 @@ class DeepseekV41Indexer(nn.Module):
                 return_value=True,
             )
         else:
-            cand_blocks = topology.candidate_topk_blocks if role.is_candidate_source else -1
-            cand_bs = topology.candidate_block_size if role.is_candidate_source else -1
-            qli_meta = ops.quant_lightning_indexer_metadata(
-                cu_seqlens_q=cu_q,
-                seqused_k=seqused_k,
-                cmp_residual_k=None,
-                batch_size=n_req,
-                max_seqlen_q=-1,
-                max_seqlen_k=-1,
-                num_heads_q=self.n_heads,
-                num_heads_k=1,
-                head_dim=self.width,
-                topk=self.index_topk,
-                mask_mode=0,
-                cmp_ratio=ratio,
-                layout_q="TND",
-                layout_k="PA_BBND",
-                candidate_topk_blocks=cand_blocks,
-                candidate_block_size=cand_bs,
-            )
             prefix_indices, prefix_scores, cand_out, cand_len = ops.quant_lightning_indexer(
                 q_quant,
                 k_cache,
@@ -394,7 +402,7 @@ class DeepseekV41Indexer(nn.Module):
                 seqused_k=seqused_k,
                 cmp_residual_k=None,
                 block_table=idx_bt,
-                metadata=qli_meta,
+                metadata=index_meta,
                 max_seqlen_q=-1,
                 mask_mode=0,
                 cmp_ratio=ratio,

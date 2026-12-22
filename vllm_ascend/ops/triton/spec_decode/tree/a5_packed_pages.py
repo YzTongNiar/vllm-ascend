@@ -16,10 +16,16 @@ prefix length and 100% ACLGraph-static.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
 from vllm.triton_utils import tl, triton
+
+
+def _op_a_enabled() -> bool:
+    # Read at launch time so AB/BA runs can switch between graph captures.
+    return os.environ.get("VLLM_ASCEND_TREE_A5_OP_A", "1") == "1"
 
 
 @dataclass(frozen=True)
@@ -58,9 +64,7 @@ def allocate_a5_scratch_plane(
     n_req = plan["n_req"]
     lane_stride = compute_a5_lane_stride(plan["req_cu"])
     if storage_block_size % lane_stride != 0:
-        raise ValueError(
-            f"storage_block_size={storage_block_size} is not divisible by lane_stride={lane_stride}"
-        )
+        raise ValueError(f"storage_block_size={storage_block_size} is not divisible by lane_stride={lane_stride}")
     lanes_per_page = storage_block_size // lane_stride
     pages_needed = math.ceil(n_req / lanes_per_page)
 
@@ -229,6 +233,52 @@ def _build_a5_fixed_tail_indices_kernel(
     tl.store(Lengths + row, tl.minimum(end - begin, WIDTH))
 
 
+@triton.jit
+def _fixed_tail_rows_kernel(
+    Starts,
+    Depths,
+    Ancestors,
+    ReqIds,
+    Qsl,
+    Indices,
+    Lengths,
+    N,
+    ANC_STRIDE: tl.constexpr,
+    WIDTH: tl.constexpr,
+    RATIO: tl.constexpr,
+    SWA: tl.constexpr,
+    TAIL_BASE: tl.constexpr,
+    LANE_STRIDE: tl.constexpr,
+    LANES_PER_PAGE: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    node = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    live = node < N
+    row = tl.where(live, node, 0)
+    start = tl.load(Starts + row).to(tl.int32)
+    depth = tl.load(Depths + row).to(tl.int32)
+    req = tl.load(ReqIds + row).to(tl.int32)
+    root = tl.load(Qsl + req).to(tl.int32)
+    base = TAIL_BASE + (req % LANES_PER_PAGE) * LANE_STRIDE - root
+    end = start + depth + 1
+    prefix = start
+    if RATIO == 2:
+        end = end >> 1
+        prefix = start >> 1
+    begin = tl.maximum(0, end - WIDTH) if SWA else tl.full((ROWS,), 0, tl.int32)
+    lane = tl.arange(0, BLOCK)
+    pos = begin[:, None] + lane[None, :]
+    tree = (pos >= prefix[:, None]) & (pos < end[:, None])
+    col = (pos + 1) * RATIO - 1 - start[:, None]
+    src = row[:, None] * ANC_STRIDE + tl.where(tree, col, 0)
+    flat = tl.load(Ancestors + src, tree, other=0).to(tl.int32)
+    slot = tl.where(tree, base[:, None] + flat, pos)
+    dst = row[:, None] * WIDTH + tl.where(lane < WIDTH, lane, 0)[None, :]
+    tl.store(Indices + dst, tl.where(pos < end[:, None], slot, -1), live[:, None] & (lane[None, :] < WIDTH))
+    tl.store(Lengths + row, tl.minimum(end - begin, WIDTH), live)
+
+
 def build_a5_tree_ori_indices(
     plan: dict,
     table_width: int,
@@ -246,7 +296,29 @@ def build_a5_tree_ori_indices(
         indices_out = torch.empty((n, 1, window_size), dtype=torch.int32, device=device)
     if lengths_out is None:
         lengths_out = torch.empty((n, 1), dtype=torch.int32, device=device)
-    if n:
+    if n and _op_a_enabled():
+        block = triton.next_power_of_2(window_size)
+        rows = 4 if block <= 128 else 2
+        _fixed_tail_rows_kernel[(triton.cdiv(n, rows),)](
+            plan["start"],
+            plan["depths"],
+            plan["ancestors"],
+            plan["req_ids"],
+            plan["query_start_loc"],
+            indices_out,
+            lengths_out,
+            n,
+            ANC_STRIDE=plan["ancestors"].shape[1],
+            WIDTH=window_size,
+            RATIO=1,
+            SWA=True,
+            TAIL_BASE=int(table_width) * int(storage_bs),
+            LANE_STRIDE=int(lane_stride),
+            LANES_PER_PAGE=int(storage_bs) // int(lane_stride),
+            ROWS=rows,
+            BLOCK=block,
+        )
+    elif n:
         _build_a5_fixed_tail_indices_kernel[(n,)](
             plan["start"],
             plan["depths"],

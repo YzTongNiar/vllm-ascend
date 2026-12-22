@@ -83,8 +83,13 @@ class GraphMetadata:
         )
     )
 
-    def __init__(self, metadata, *, skip_fields=()):
+    def __init__(self, metadata, *, skip_fields=(), input_block_tables=()):
         self.copies = []
+        self.bound_tables = []
+        # Only gathered, batch-ordered tables have the persistent addresses
+        # shared by get_dummy_block_tables and gather_block_tables. The raw
+        # request-state tables (block_tables[g].gpu) are in a different order.
+        tables = {table.data_ptr(): table for table in input_block_tables}
         memo = {}
         ignored = self._STATIC_FIELDS | frozenset(skip_fields)
 
@@ -94,6 +99,22 @@ class GraphMetadata:
             if isinstance(value, torch.Tensor):
                 key = (value.data_ptr(), tuple(value.shape), tuple(value.stride()), value.dtype, value.device)
                 if key not in memo:
+                    table = tables.get(key[0]) if name == "block_table" else None
+                    if (
+                        table is not None
+                        and len(path) == 3
+                        and path[0] == "attention"
+                        and is_dataclass(metadata["attention"][path[1]])
+                        and value.ndim == 2
+                        and value.shape[0] <= table.shape[0]
+                        and value.shape[1] == table.shape[1]
+                        and value.stride() == table.stride()
+                        and value.dtype == table.dtype
+                        and value.device == table.device
+                    ):
+                        memo[key] = value
+                        self.bound_tables.append((path, value))
+                        return value
                     memo[key] = value.clone()
                     self.copies.append((path, memo[key]))
                 return memo[key]
@@ -114,6 +135,21 @@ class GraphMetadata:
         self.value = clone(metadata)
 
     def update(self, metadata):
+        # The gather kernel clears padded and previously dirty rows before
+        # replay. A short view may omit the padded tail. Never write a
+        # replacement table into an unrelated runner-owned allocation.
+        for path, table in self.bound_tables:
+            value = metadata["attention"][path[1]].block_table
+            if (
+                value.data_ptr() != table.data_ptr()
+                or value.dtype != table.dtype
+                or value.stride() != table.stride()
+                or value.shape[1:] != table.shape[1:]
+                or value.shape[0] > table.shape[0]
+            ):
+                raise RuntimeError(f"Tree FULL gathered block table changed at {path}")
+            if value.shape[0] < table.shape[0]:
+                table[value.shape[0] :].zero_()
         for path, destination in self.copies:
             value = metadata
             for key in path:
@@ -319,9 +355,8 @@ class GraphNodeCommit:
 class TreeTargetGraph:
     """One exact tree shape and prefix-capacity gear, with private storage.
 
-    Capture is lazy because the real cache-group bindings only exist after
-    request admission. Warmup writes original KV to the same tree slots and
-    leaves compressed/state history untouched; accepted state is a later graph.
+    A5 pre-captures uniform gears with inactive commitment. Other targets
+    can capture lazily once real cache-group bindings exist.
     """
 
     def __init__(self, runner, desc, capacity, layout, *, pool=None, stream=None, stats=None):
@@ -337,9 +372,19 @@ class TreeTargetGraph:
         self.runner, self.desc = runner, desc
         self.pool, self.stream = pool, stream
         self.stats = stats if stats is not None else TreeGraphStats()
+        self.arch_opt = layout.get("a5_precapture", False) and cp._arch_opt_enabled()
+        skip_fields = GraphMetadata._A5_UNUSED_FIELDS if int(layout.get("a5_scratch_base", 0)) > 0 else ()
+        tables = ()
+        if self.arch_opt:
+            # Pure A5 tree attention uses block tables and RoPE views. CPU
+            # lengths and boundaries are consumed by the builder, not replay.
+            skip_fields = skip_fields | {"seq_lens_cpu", "query_start_loc_cpu"}
+            if not runner.use_pp and runner.pcp_manager is None and runner.block_tables.cp_size == 1:
+                tables = runner.block_tables.input_block_tables
         self.metadata = GraphMetadata(
             {"attention": runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])},
-            skip_fields=GraphMetadata._A5_UNUSED_FIELDS if int(layout.get("a5_scratch_base", 0)) > 0 else (),
+            skip_fields=skip_fields,
+            input_block_tables=tables,
         )
         # Index outputs share the attention metadata views and are produced
         # inside the target graph; copying their old contents is unnecessary.
@@ -369,8 +414,10 @@ class TreeTargetGraph:
         self.layout["full_graph"] = self
         self.post_graph = None
         self.query_graphs = {}
+        self._last_n_real = self.num_reqs
         self.replays = 0
         n = desc.num_tokens
+        self._engram_dp_tokens = torch.full([runner.dp_size], n, device="cpu") if self.arch_opt else None
         num_tokens_across_dp = (
             torch.full((runner.dp_size,), n, dtype=torch.int32, device="cpu")
             if getattr(runner, "dp_size", 1) > 1
@@ -468,12 +515,24 @@ class TreeTargetGraph:
             torch.index_select(counts, 0, rows, out=self.prefixes)
         else:
             torch.index_select(counts, 0, rows, out=self.prefixes[:n_real])
-            self.prefixes[n_real:].zero_()
+            if not self.arch_opt or not cp._arch_opt_enabled() or n_real < self._last_n_real:
+                self.prefixes[n_real:].zero_()
 
     def _stage_target(self, layout):
         cap_reqs = getattr(self, "num_reqs", self.prefixes.shape[0])
         n_real = len(layout["start_cpu"])
-        if n_real == cap_reqs:
+        if getattr(self, "arch_opt", False) and cp._arch_opt_enabled() and 0 < n_real <= cap_reqs:
+            # QSL is fixed by lookup_a5. Only newly inactive rows can
+            # contain stale topology from an earlier replay of this gear.
+            for key in ("parents", "depths", "num_nodes"):
+                destination = self.topology.value[key]
+                if n_real == cap_reqs:
+                    destination.copy_(layout[key])
+                else:
+                    destination[:n_real].copy_(layout[key])
+                if n_real < self._last_n_real:
+                    destination[n_real : self._last_n_real].zero_()
+        elif n_real == cap_reqs:
             self.topology.update({key: layout[key] for key in self.topology.value})
         elif 0 < n_real < cap_reqs:
             topo = self.topology.value
@@ -485,6 +544,7 @@ class TreeTargetGraph:
             topo["num_nodes"][n_real:].zero_()
         else:
             raise RuntimeError(f"Tree FULL request count {n_real} exceeds captured gear {cap_reqs}")
+        self._last_n_real = n_real
         self.metadata.update(
             {"attention": self.runner.model_state.attn_metadata, "tree_indices": layout.get("graph_tree_indices", [])}
         )
@@ -518,7 +578,11 @@ class TreeTargetGraph:
                     self.runner.vllm_config,
                     num_tokens=n,
                     cudagraph_runtime_mode=self.desc.cg_mode,
-                    num_tokens_across_dp=torch.full([self.runner.dp_size], n),
+                    num_tokens_across_dp=(
+                        self._engram_dp_tokens
+                        if getattr(self, "_engram_dp_tokens", None) is not None and cp._arch_opt_enabled()
+                        else torch.full([self.runner.dp_size], n)
+                    ),
                     batch_descriptor=None,
                     slot_mapping=None,
                 ),
@@ -542,7 +606,49 @@ class TreeTargetGraph:
         self.post_graph.replay(idx_mapping, acceptance)
         self.plan["committed"] = True
 
+    def precapture_queries(self):
+        """Bind exactly the target outputs that GPUModelRunner passes to propose."""
+        from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
+
+        hidden, aux = self.output if isinstance(self.output, tuple) else (self.output, ())
+        tensors = [get_drafter_hidden_states(self.runner.model, hidden), *(aux or ())]
+        positions = self.runner.input_buffers.positions[: self.desc.num_tokens]
+        key = tuple(cp._key(tensor) for tensor in [*tensors, positions])
+        compactor = self.post_graph.compactor
+        # compact_tree_query_along_path only reads path and active. Both
+        # are disabled during capture, and refreshed in order by post replay.
+        acceptance = TreeAcceptance.from_path(
+            compactor._path[: self.num_reqs],
+            torch.zeros(self.num_reqs, device=self.runner.device, dtype=torch.int32),
+        )
+        acceptance.active = compactor._active[: self.num_reqs]
+        self.query_graphs[key] = TreeQueryGraph(
+            tensors,
+            self.layout["qsl"],
+            acceptance,
+            positions,
+            pool=self.pool,
+            stream=self.stream,
+            stats=self.stats,
+            staged=True,
+        )
+
     def compact_queries(self, tensors, qsl, acceptance, positions):
+        if self.arch_opt and cp._arch_opt_enabled():
+            # The sampler publishes the same object to commit and propose.
+            # Only active rows write, so one capacity graph covers all DP tails.
+            key = tuple(cp._key(tensor) for tensor in [*tensors, positions])
+            graph = self.query_graphs.get(key)
+            hit = graph is not None and self.plan["committed"] and self.post_graph.staged_acceptance is acceptance
+            self.stats.record_lookup("query", hit)
+            if hit:
+                graph.replay(qsl, acceptance)
+            else:
+                # A different output binding must never trigger live capture.
+                from vllm_ascend.worker.v2.spec_decode.tree.kv_layout import compact_tree_query_along_path
+
+                compact_tree_query_along_path(tensors, qsl, acceptance, positions)
+            return
         key = (
             tuple(cp._key(tensor) for tensor in [*tensors, positions]),
             tuple(acceptance.path_node_ids.shape),
@@ -561,18 +667,23 @@ class TreeTargetGraph:
 class TreeQueryGraph:
     """Accepted hidden/aux rows and logical positions for the next draft."""
 
-    def __init__(self, tensors, qsl, acceptance, positions, *, pool=None, stream=None, stats=None):
-        from vllm_ascend.worker.v2.spec_decode.tree.kv_layout import compact_tree_query_along_path
+    def __init__(self, tensors, qsl, acceptance, positions, *, pool=None, stream=None, stats=None, staged=False):
+        from vllm_ascend.worker.v2.spec_decode.tree import kv_layout
 
-        self.qsl = qsl.clone()
-        self.acceptance = TreeAcceptance.from_path(
-            torch.full_like(acceptance.path_node_ids, -1), torch.zeros_like(acceptance.num_sampled)
+        self.staged = staged
+        self.qsl = qsl if staged else qsl.clone()
+        self.acceptance = (
+            acceptance
+            if staged
+            else TreeAcceptance.from_path(
+                torch.full_like(acceptance.path_node_ids, -1), torch.zeros_like(acceptance.num_sampled)
+            )
         )
         self.stats = stats if stats is not None else TreeGraphStats()
         self.replays = 0
 
         def run():
-            compact_tree_query_along_path(tensors, self.qsl, self.acceptance, positions)
+            kv_layout.compact_tree_query_along_path(tensors, self.qsl, self.acceptance, positions)
 
         # Disabled request rows make warmup/capture non-mutating.
         with torch.inference_mode():
@@ -580,26 +691,24 @@ class TreeQueryGraph:
             self.graph = torch.npu.NPUGraph()
             with torch.npu.graph(self.graph, pool=pool, stream=stream):
                 run()
+        if staged:
+            # Growing the module's constant caches for a larger gear replaces
+            # their entries. Keep the addresses recorded by this graph alive.
+            self._constants = tuple(
+                cache[qsl.device]
+                for cache in (kv_layout._root_col, kv_layout._valid_root_col, kv_layout._dst_off_arange)
+            )
         self.stats.record_capture("query")
-        self.stats.set_workspace_bytes(
-            "query",
-            id(self),
-            self.stats.tensor_bytes(
-                [
-                    self.qsl,
-                    self.acceptance.path_node_ids,
-                    self.acceptance.num_sampled,
-                    self.acceptance.num_accepted,
-                    self.acceptance.endpoint_node,
-                    self.acceptance.active,
-                ]
-            ),
-        )
+        retained = [self.acceptance.num_sampled, self.acceptance.num_accepted, self.acceptance.endpoint_node]
+        if not staged:
+            retained.extend((self.qsl, self.acceptance.path_node_ids, self.acceptance.active))
+        self.stats.set_workspace_bytes("query", id(self), self.stats.tensor_bytes(retained))
 
     def replay(self, qsl, acceptance):
-        self.qsl.copy_(qsl)
-        for field in fields(TreeAcceptance):
-            getattr(self.acceptance, field.name).copy_(getattr(acceptance, field.name))
+        if not self.staged:
+            self.qsl.copy_(qsl)
+            for field in fields(TreeAcceptance):
+                getattr(self.acceptance, field.name).copy_(getattr(acceptance, field.name))
         self.graph.replay()
         self.replays += 1
         self.stats.record_replay("query")
@@ -618,6 +727,8 @@ class TreePostGraph:
         self.endpoint = torch.zeros(self.num_reqs, dtype=torch.long, device=runner.device)
         self.nodes = GraphNodeCommit(plan, target.prefixes)
         self.replays = 0
+        self._last_n_real = 0
+        self.staged_acceptance = None
         # Warmup/capture must not relocate real KV twice. Empty paths are a
         # device no-op, while recording precisely the same operations.
         self.compactor._idx[: self.num_reqs].zero_()
@@ -641,6 +752,8 @@ class TreePostGraph:
             self.nodes.staging,
             *(slots_buf for *_, slots_buf in self.nodes.a5_folded_jobs),
         ]
+        if target.arch_opt:
+            retained.append(self.compactor._depth)
         retained.extend(self.compactor._binding_scratch.values())
         target.stats.set_workspace_bytes("post", id(self), target.stats.tensor_bytes(retained))
         logger.info("Captured DSV4 tree FULL accepted-state requests=%s", self.num_reqs)
@@ -663,15 +776,25 @@ class TreePostGraph:
         n_real = acceptance.path_node_ids.shape[0]
         if n_real > n:
             raise RuntimeError(f"TreePostGraph replay reqs {n_real} > captured {n}")
-        self.compactor._idx[:n_real].copy_(idx_mapping[:n_real])
+        optimized = self.target.arch_opt and cp._arch_opt_enabled()
+        # Direct A5 scratch commitment uses batch-order tables, not state IDs.
+        needs_idx = not optimized or bool(self.compactor._groups)
+        if needs_idx:
+            self.compactor._idx[:n_real].copy_(idx_mapping[:n_real])
         self.compactor._path[:n_real].copy_(acceptance.path_node_ids)
         self.compactor._active[:n_real].copy_(acceptance.active)
         self.endpoint[:n_real].copy_(acceptance.endpoint_node)
-        if n_real < n:
-            self.compactor._idx[n_real:n].zero_()
-            self.compactor._path[n_real:n].fill_(-1)
-            self.compactor._active[n_real:n].fill_(False)
-            self.endpoint[n_real:n].zero_()
+        # All four buffers start disabled and the captured kernels only read
+        # them. Growing fills every new row, shrinking invalidates the delta.
+        end = self._last_n_real if optimized else n
+        if n_real < end:
+            if needs_idx:
+                self.compactor._idx[n_real:end].zero_()
+            self.compactor._path[n_real:end].fill_(-1)
+            self.compactor._active[n_real:end].fill_(False)
+            self.endpoint[n_real:end].zero_()
+        self._last_n_real = n_real
+        self.staged_acceptance = acceptance if optimized else None
         self.graph.replay()
         self.replays += 1
         self.target.stats.record_replay("post")
@@ -683,6 +806,7 @@ class TreeFullGraphManager:
     def __init__(self, runner):
         self.runner = runner
         self.graphs = {}
+        self.a5_width = None
         self.stats = TreeGraphStats()
         # Serialized tree phases/gears reuse temporary allocations. Persistent
         # metadata, outputs and plans remain owned by each graph. Separate pools
@@ -796,6 +920,12 @@ class TreeFullGraphManager:
                     target = TreeTargetGraph(
                         runner, desc, cap, dummy_layout, pool=self.pool, stream=self.stream, stats=self.stats
                     )
+                    if target.arch_opt:
+                        # All ranks enter in the same descriptor/capacity order.
+                        # Keep the target layout bound through post capture.
+                        target.post_graph = TreePostGraph(target)
+                        if not runner.use_pp and pcp_manager is None:
+                            target.precapture_queries()
                     target.plan["committed"] = True
                     self.graphs[key] = target
                     captured += 1
@@ -807,6 +937,14 @@ class TreeFullGraphManager:
             if metadata is not None:
                 metadata.finish()
             torch.npu.synchronize()
+        self.a5_width = width
+        if captured and cp._arch_opt_enabled():
+            logger.info(
+                "A5 FULL gathered tables=%d mutable paths=%s graph stats=%s",
+                len(target.metadata.bound_tables),
+                [path for path, _ in target.metadata.copies],
+                self.stats.snapshot(),
+            )
         logger.info(
             "Pre-captured %d A5 DSV4 tree FULL target graphs (reqs=%s, capacities=%s)",
             captured,
@@ -848,29 +986,42 @@ class TreeFullGraphManager:
         ):
             return model(**inputs)
 
+    def lookup_a5(self, desc, qsl_cpu, raw_cap):
+        """Select only an exact uniform gear, allowing a padded DP suffix."""
+        if not desc.num_reqs or not 0 < len(qsl_cpu) - 1 <= desc.num_reqs:
+            return None
+        width, remainder = divmod(desc.num_tokens, desc.num_reqs)
+        if remainder or width <= 0 or any(offset != i * width for i, offset in enumerate(qsl_cpu)):
+            return None
+        capacity = _a5_tree_capacity(raw_cap, self.runner.model_config.max_model_len)
+        return self.graphs.get(("a5_precaptured", desc.num_reqs, desc.num_tokens, capacity))
+
     def run(self, desc):
         layout = cp._LAYOUT
+        # Input preparation already checked every boundary for a borrowed
+        # layout. Do not re-walk the batch on the dispatch hot path.
+        target = layout.get("precaptured_target")
+        if target is not None and target.desc == desc:
+            self.stats.record_lookup("target", True)
+            return target.replay(layout)
         raw_cap = max(layout["start_cpu"]) + layout["max_depth"] + 1
         is_a5 = int(layout.get("a5_scratch_base", 0)) > 0
         if is_a5:
             capacity = _a5_tree_capacity(raw_cap, self.runner.model_config.max_model_len)
             qsl_cpu = layout["qsl_cpu"]
-            n_real = len(qsl_cpu) - 1
-            w = (
-                desc.num_tokens // desc.num_reqs
-                if (desc.num_reqs is not None and desc.num_reqs > 0 and desc.num_tokens % desc.num_reqs == 0)
-                else 0
-            )
-            if w > 0 and 0 < n_real <= desc.num_reqs and all(qsl_cpu[i] == i * w for i in range(n_real + 1)):
-                a5_key = ("a5_precaptured", desc.num_reqs, desc.num_tokens, capacity)
-                target = self.graphs.get(a5_key)
-                if target is not None:
-                    self.stats.record_lookup("target", True)
-                    return target.replay(layout)
-            if getattr(self.runner, "dp_size", 1) > 1:
+            target = self.lookup_a5(desc, qsl_cpu, raw_cap)
+            if target is not None:
+                self.stats.record_lookup("target", True)
+                return target.replay(layout)
+            if getattr(self.runner, "dp_size", 1) > 1 or (self.a5_width and cp._arch_opt_enabled()):
                 self.stats.record_lookup("target", False)
+                if self.a5_width and cp._arch_opt_enabled() and "prefix_source" in layout:
+                    # Preserve rejection-corrected counts on a truncated
+                    # single-rank gear, which used to capture lazily.
+                    counts, rows = layout["prefix_source"]
+                    layout["graph_prefixes"] = counts.index_select(0, rows)
                 logger.warning_once(
-                    "[tree_full_graph] A5 DP>1 miss for desc=%r qsl=%s cap=%s; falling back to 1-pass eager",
+                    "[tree_full_graph] A5 miss for desc=%r qsl=%s cap=%s; falling back to 1-pass eager",
                     desc,
                     qsl_cpu,
                     capacity,
