@@ -709,9 +709,12 @@ class NPUPlatform(Platform):
             padded_num_tokens = math.ceil(max_tokens_across_dp / tp_world_size) * tp_world_size
             reserved_mc2_mask = get_mc2_mask()
             if reserved_mc2_mask is not None:
+                from vllm_ascend.ascend_forward_context import invalidate_a5_idle_dp_mc2_mask
+
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
                 mc2_mask[:num_actual_tokens] = True
                 mc2_mask[num_actual_tokens:] = False
+                invalidate_a5_idle_dp_mc2_mask()
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,

@@ -1,5 +1,9 @@
+import os
+
 import torch
 import torch_npu
+
+_W3_COMPACT_ENABLED = os.environ.get("VLLM_ASCEND_A5_TREE_POST_REJECT_FUSE", "0").strip() == "1"
 
 from vllm_ascend.worker.v2.spec_decode.tree.acceptance import TreeAcceptance
 from vllm_ascend.worker.v2.spec_decode.tree.transport import TreeRowMove, relocate_tree_rows
@@ -55,6 +59,31 @@ def iter_unique_kv_cache_tensors(kv_cache) -> list[torch.Tensor]:
 
 
 def compact_tree_query_along_path(
+    tensors: list[torch.Tensor],
+    query_start_loc: torch.Tensor,
+    acceptance: TreeAcceptance,
+    linearize_positions: torch.Tensor,
+    *,
+    compact_workspace=None,
+) -> None:
+    if _W3_COMPACT_ENABLED and compact_workspace is not None:
+        from vllm_ascend.ops.triton.spec_decode.tree.fused_compact_query import fused_compact_tree_query_
+
+        if fused_compact_tree_query_(
+            tensors=tensors,
+            path_node_ids=acceptance.path_node_ids,
+            query_start_loc=query_start_loc,
+            active=acceptance.active,
+            linearize_positions=linearize_positions,
+            workspace=compact_workspace,
+            path_includes_root=False,
+            block_d=256,
+        ):
+            return
+    _compact_tree_query_along_path_stock(tensors, query_start_loc, acceptance, linearize_positions)
+
+
+def _compact_tree_query_along_path_stock(
     tensors: list[torch.Tensor],
     query_start_loc: torch.Tensor,
     acceptance: TreeAcceptance,

@@ -78,7 +78,12 @@ class TreePhase:
         result.num_reqs = self.num_reqs
         result.num_actual_tokens = result.num_input_tokens = self.num_tokens
         result.max_query_len = int(torch.diff(self.query_start_loc_cpu).max())
-        result.max_seq_len = int(result.seq_lens_cpu_upper_bound.max())
+        seq_lens_cpu = result.seq_lens_cpu_upper_bound
+        if seq_lens_cpu is None:
+            seq_lens_cpu = result.seq_lens_cpu
+        result.max_seq_len = (
+            int(seq_lens_cpu.max()) if seq_lens_cpu is not None else original.max_seq_len
+        )
         result.graph_pad_size = -1
         result.for_cudagraph_capture = False
         result.actual_seq_lengths_q = self.query_start_loc_cpu[1:].tolist()

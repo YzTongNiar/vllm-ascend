@@ -8,8 +8,11 @@ Target sampling and rejection stay outside these graphs, as in chain decoding.
 """
 
 import copy
+import os
 from dataclasses import fields, is_dataclass
 from math import prod
+
+_A5_TREE_REPLAY_FASTPATH = os.environ.get("VLLM_ASCEND_A5_TREE_REPLAY_FASTPATH", "0").strip() == "1"
 
 import torch
 from vllm.logger import init_logger
@@ -133,8 +136,98 @@ class GraphMetadata:
             return value
 
         self.value = clone(metadata)
+        self._fast_bound_tables = tuple(
+            (
+                path,
+                path[1],
+                table,
+                table.data_ptr(),
+                table.dtype,
+                table.stride(),
+                table.shape[0],
+                table.shape[1:],
+            )
+            for path, table in self.bound_tables
+        )
+        fast_copies = []
+        for path, destination in self.copies:
+            cur = metadata
+            steps = []
+            for key in path:
+                is_dc = is_dataclass(cur)
+                steps.append((is_dc, key))
+                cur = getattr(cur, key) if is_dc else cur[key]
+            if len(steps) == 3 and not steps[0][0] and path[0] == "attention" and not steps[1][0] and steps[2][0]:
+                kind = 3
+                spec = (path[1], path[2])
+            elif (
+                len(steps) == 4
+                and not steps[0][0]
+                and path[0] == "attention"
+                and not steps[1][0]
+                and steps[2][0]
+                and steps[3][0]
+            ):
+                kind = 4
+                spec = (path[1], path[2], path[3])
+            else:
+                kind = 0
+                spec = tuple(steps)
+            fast_copies.append(
+                (
+                    kind,
+                    spec,
+                    path,
+                    destination,
+                    destination.dtype,
+                    destination.shape,
+                    len(destination.shape),
+                    destination.shape[0] if destination.ndim >= 1 else 0,
+                    destination.shape[1:],
+                    destination.data_ptr(),
+                )
+            )
+        self._fast_copies = tuple(fast_copies)
 
     def update(self, metadata):
+        if _A5_TREE_REPLAY_FASTPATH:
+            attn = metadata.get("attention")
+            for path, layer_key, table, ptr, dtype, stride, rows, tail_shape in self._fast_bound_tables:
+                value = attn[layer_key].block_table
+                vshape = value.shape
+                if (
+                    value.data_ptr() != ptr
+                    or value.dtype != dtype
+                    or value.stride() != stride
+                    or vshape[1:] != tail_shape
+                    or vshape[0] > rows
+                ):
+                    raise RuntimeError(f"Tree FULL gathered block table changed at {path}")
+                if vshape[0] < rows:
+                    table[vshape[0] :].zero_()
+            for kind, spec, path, destination, dtype, shape, ndim, rows, tail_shape, dst_ptr in self._fast_copies:
+                if kind == 3:
+                    value = getattr(attn[spec[0]], spec[1])
+                elif kind == 4:
+                    value = getattr(getattr(attn[spec[0]], spec[1]), spec[2])
+                else:
+                    value = metadata
+                    for is_dc, key in spec:
+                        value = getattr(value, key) if is_dc else value[key]
+                if value is None:
+                    continue
+                if value.dtype != dtype:
+                    raise RuntimeError(f"Tree FULL metadata shape changed at {path}")
+                vshape = value.shape
+                if vshape == shape:
+                    if value.data_ptr() != dst_ptr:
+                        destination.copy_(value)
+                elif len(vshape) == ndim and ndim >= 1 and vshape[1:] == tail_shape and vshape[0] < rows:
+                    destination[: vshape[0]].copy_(value)
+                    destination[vshape[0] :].zero_()
+                else:
+                    raise RuntimeError(f"Tree FULL metadata shape changed at {path}")
+            return
         # The gather kernel clears padded and previously dirty rows before
         # replay. A short view may omit the padded tail. Never write a
         # replacement table into an unrelated runner-owned allocation.
@@ -524,14 +617,20 @@ class TreeTargetGraph:
         if getattr(self, "arch_opt", False) and cp._arch_opt_enabled() and 0 < n_real <= cap_reqs:
             # QSL is fixed by lookup_a5. Only newly inactive rows can
             # contain stale topology from an earlier replay of this gear.
-            for key in ("parents", "depths", "num_nodes"):
-                destination = self.topology.value[key]
-                if n_real == cap_reqs:
-                    destination.copy_(layout[key])
-                else:
-                    destination[:n_real].copy_(layout[key])
-                if n_real < self._last_n_real:
-                    destination[n_real : self._last_n_real].zero_()
+            topology = self.topology.value
+            if _A5_TREE_REPLAY_FASTPATH and n_real == cap_reqs and cap_reqs == 1:
+                topology["parents"].copy_(layout["parents"])
+                topology["depths"].copy_(layout["depths"])
+                topology["num_nodes"].copy_(layout["num_nodes"])
+            else:
+                for key in ("parents", "depths", "num_nodes"):
+                    destination = topology[key]
+                    if n_real == cap_reqs:
+                        destination.copy_(layout[key])
+                    else:
+                        destination[:n_real].copy_(layout[key])
+                    if n_real < self._last_n_real:
+                        destination[n_real : self._last_n_real].zero_()
         elif n_real == cap_reqs:
             self.topology.update({key: layout[key] for key in self.topology.value})
         elif 0 < n_real < cap_reqs:
@@ -590,6 +689,10 @@ class TreeTargetGraph:
                 prepare_engram()
         if early:
             self._stage_target(layout)
+        from vllm_ascend.ascend_forward_context import apply_a5_idle_dp_mc2_mask, apply_a5_idle_dp_zero_attn
+        _is_dummy = bool(getattr(self.runner, "_a5_dp_dummy_step", False))
+        apply_a5_idle_dp_mc2_mask(self.desc.num_tokens, _is_dummy)
+        apply_a5_idle_dp_zero_attn(_is_dummy)
         cp._LAYOUT, cp._PLAN = self.layout, self.plan
         self.plan["committed"] = False
         self.graph.replay()
@@ -682,8 +785,18 @@ class TreeQueryGraph:
         self.stats = stats if stats is not None else TreeGraphStats()
         self.replays = 0
 
+        self.compact_workspace = None
+        if kv_layout._W3_COMPACT_ENABLED and qsl.device.type == "npu":
+            from vllm_ascend.ops.triton.spec_decode.tree.fused_compact_query import CompactQueryWorkspace
+
+            num_reqs, spec_len = self.acceptance.path_node_ids.shape
+            if 0 < num_reqs <= 32 and 1 <= spec_len <= 15:
+                self.compact_workspace = CompactQueryWorkspace.allocate(num_reqs, spec_len + 1, qsl.device)
+
         def run():
-            kv_layout.compact_tree_query_along_path(tensors, self.qsl, self.acceptance, positions)
+            kv_layout.compact_tree_query_along_path(
+                tensors, self.qsl, self.acceptance, positions, compact_workspace=self.compact_workspace
+            )
 
         # Disabled request rows make warmup/capture non-mutating.
         with torch.inference_mode():
@@ -697,9 +810,12 @@ class TreeQueryGraph:
             self._constants = tuple(
                 cache[qsl.device]
                 for cache in (kv_layout._root_col, kv_layout._valid_root_col, kv_layout._dst_off_arange)
+                if qsl.device in cache
             )
         self.stats.record_capture("query")
         retained = [self.acceptance.num_sampled, self.acceptance.num_accepted, self.acceptance.endpoint_node]
+        if self.compact_workspace is not None:
+            retained.extend((self.compact_workspace.src, self.compact_workspace.dst))
         if not staged:
             retained.extend((self.qsl, self.acceptance.path_node_ids, self.acceptance.active))
         self.stats.set_workspace_bytes("query", id(self), self.stats.tensor_bytes(retained))

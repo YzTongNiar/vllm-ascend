@@ -312,6 +312,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
+            from vllm_ascend.ascend_forward_context import apply_a5_idle_dp_mc2_mask, apply_a5_idle_dp_zero_attn
+            _is_dummy = bool(getattr(self.model_runner, "_a5_dp_dummy_step", False))
+            apply_a5_idle_dp_mc2_mask(num_tokens, _is_dummy)
+            apply_a5_idle_dp_zero_attn(_is_dummy)
             if use_updatable_graph(attn_backend):
                 return self._updatable_graph_replay(desc, attn_metadata)
             else:

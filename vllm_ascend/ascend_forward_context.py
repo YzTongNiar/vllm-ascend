@@ -1,3 +1,4 @@
+import os
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -294,7 +295,10 @@ def get_mc2_tokens_capacity():
 
 
 def set_mc2_mask(vllm_config, device):
-    global _reserved_mc2_mask
+    global _reserved_mc2_mask, _A5_IDLE_DP_ATTN_SCALE, _A5_IDLE_DP_ATTN_SCALE_VAL
+    if _A5_IDLE_DP_ATTN_SCALE is None and _get_a5_idle_dp_zero_attn():
+        _A5_IDLE_DP_ATTN_SCALE = torch.ones((1,), dtype=torch.int32, device=device)
+        _A5_IDLE_DP_ATTN_SCALE_VAL = 1
     if _reserved_mc2_mask is not None:
         return
     if is_moe_model(vllm_config):
@@ -307,6 +311,120 @@ def set_mc2_mask(vllm_config, device):
 
 def get_mc2_mask():
     return _reserved_mc2_mask
+
+
+_A5_IDLE_DP_MC2_ACTIVE: int | None = None
+
+
+def _get_a5_idle_dp_mc2_active() -> int:
+    global _A5_IDLE_DP_MC2_ACTIVE
+    if _A5_IDLE_DP_MC2_ACTIVE is None:
+        raw = os.environ.get("VLLM_ASCEND_A5_IDLE_DP_MC2_ACTIVE", "").strip()
+        _A5_IDLE_DP_MC2_ACTIVE = int(raw) if raw else -1
+    return _A5_IDLE_DP_MC2_ACTIVE
+
+
+import threading as _a5_mc2_threading
+
+_A5_MC2_MASK_LOCK = _a5_mc2_threading.Lock()
+_A5_MC2_MASK_STATE: tuple[int, int, bool, int] | None = None
+_A5_MC2_MASK_STREAM: int | None = None
+_A5_MC2_MASK_OWNER: torch.Tensor | None = None
+
+
+def invalidate_a5_idle_dp_mc2_mask() -> None:
+    """Invalidate cached MC2 mask state after any external writer."""
+    global _A5_MC2_MASK_STATE, _A5_MC2_MASK_STREAM, _A5_MC2_MASK_OWNER
+    with _A5_MC2_MASK_LOCK:
+        _A5_MC2_MASK_STATE = None
+        _A5_MC2_MASK_STREAM = None
+        _A5_MC2_MASK_OWNER = None
+
+
+def apply_a5_idle_dp_mc2_mask(num_tokens: int, is_dummy: bool) -> None:
+    global _A5_MC2_MASK_STATE, _A5_MC2_MASK_STREAM, _A5_MC2_MASK_OWNER
+    idle_n = _get_a5_idle_dp_mc2_active()
+    if idle_n < 0 or num_tokens <= 0:
+        invalidate_a5_idle_dp_mc2_mask()
+        return
+    reserved = get_mc2_mask()
+    if reserved is None:
+        invalidate_a5_idle_dp_mc2_mask()
+        return
+    if reserved.ndim != 1 or reserved.dtype != torch.bool:
+        raise RuntimeError("MC2 reserved mask must be a 1-D bool tensor")
+    if num_tokens > reserved.numel():
+        raise RuntimeError(f"MC2 mask overflow: num_tokens={num_tokens} capacity={reserved.numel()}")
+    capturing = torch.npu.is_current_stream_capturing()
+    state = (reserved.data_ptr(), int(num_tokens), bool(is_dummy), int(idle_n))
+    stream_id = int(torch.npu.current_stream(reserved.device).npu_stream)
+    with _A5_MC2_MASK_LOCK:
+        if (
+            not capturing
+            and _A5_MC2_MASK_STATE == state
+            and _A5_MC2_MASK_STREAM == stream_id
+            and _A5_MC2_MASK_OWNER is not None
+            and _A5_MC2_MASK_OWNER.device == reserved.device
+        ):
+            return
+        _A5_MC2_MASK_STATE = None
+        _A5_MC2_MASK_STREAM = None
+        _A5_MC2_MASK_OWNER = None
+        mask = reserved[:num_tokens]
+        if is_dummy:
+            k = min(idle_n, num_tokens)
+            if k > 0:
+                mask[:k].fill_(True)
+            if k < num_tokens:
+                mask[k:].fill_(False)
+        else:
+            mask.fill_(True)
+        if not capturing:
+            _A5_MC2_MASK_STATE = state
+            _A5_MC2_MASK_STREAM = stream_id
+            _A5_MC2_MASK_OWNER = reserved
+
+
+_A5_IDLE_DP_ZERO_ATTN: bool | None = None
+_A5_IDLE_DP_ATTN_SCALE: torch.Tensor | None = None
+_A5_IDLE_DP_ATTN_SCALE_VAL: int | None = None
+
+
+def _get_a5_idle_dp_zero_attn() -> bool:
+    global _A5_IDLE_DP_ZERO_ATTN
+    if _A5_IDLE_DP_ZERO_ATTN is None:
+        _A5_IDLE_DP_ZERO_ATTN = os.environ.get("VLLM_ASCEND_A5_IDLE_DP_ZERO_ATTN", "0").strip() == "1"
+    return _A5_IDLE_DP_ZERO_ATTN
+
+
+def get_a5_idle_dp_attn_scale(device: torch.device | None = None) -> torch.Tensor | None:
+    global _A5_IDLE_DP_ATTN_SCALE, _A5_IDLE_DP_ATTN_SCALE_VAL
+    if not _get_a5_idle_dp_zero_attn():
+        return None
+    if _A5_IDLE_DP_ATTN_SCALE is None:
+        if torch.npu.is_current_stream_capturing():
+            return None
+        dev = device if device is not None else torch.device(f"npu:{torch.npu.current_device()}")
+        _A5_IDLE_DP_ATTN_SCALE = torch.ones((1,), dtype=torch.int32, device=dev)
+        _A5_IDLE_DP_ATTN_SCALE_VAL = 1
+    return _A5_IDLE_DP_ATTN_SCALE
+
+
+def apply_a5_idle_dp_zero_attn(is_dummy: bool) -> None:
+    global _A5_IDLE_DP_ATTN_SCALE_VAL
+    if not _get_a5_idle_dp_zero_attn():
+        return
+    if torch.npu.is_current_stream_capturing():
+        return
+    scale = get_a5_idle_dp_attn_scale()
+    if scale is None:
+        return
+    target = 0 if is_dummy else 1
+    if target != _A5_IDLE_DP_ATTN_SCALE_VAL:
+        scale.fill_(target)
+        _A5_IDLE_DP_ATTN_SCALE_VAL = target
+
+
 
 
 def _select_capacity_and_expert_density_moe_comm_method(

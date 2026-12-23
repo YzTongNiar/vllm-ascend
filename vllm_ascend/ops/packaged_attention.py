@@ -22,6 +22,11 @@ import torch
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
+    import os
+    if name == "mixed_quant_sparse_flash_mla" and os.environ.get("VLLM_ASCEND_A5_MQSMLA_WRAP", "0").strip() == "1":
+        compute = import_module("vllm_ascend.ops.tree_race_b.mqsmla_wrap")
+        metadata = import_module("ops.mixed_quant_sparse_flash_mla_metadata")
+        return getattr(compute, name), getattr(metadata, f"{name}_metadata")
     suffix = "_dsl" if name in ("quant_lightning_indexer", "quant_sparse_lightning_indexer") else ""
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")

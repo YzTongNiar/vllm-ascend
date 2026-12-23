@@ -286,6 +286,12 @@ def qsmla(
     else:
         cmp_indices = None
         cmp_lengths = None
+    from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+    _attn_scale = get_a5_idle_dp_attn_scale(q.device)
+    if _attn_scale is not None:
+        ori_lengths = ori_lengths * _attn_scale
+        if has_cmp and cmp_lengths is not None:
+            cmp_lengths = cmp_lengths * _attn_scale
     task_metadata = metadata.swa.smla_metadata
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     output, _ = ops.mixed_quant_sparse_flash_mla(

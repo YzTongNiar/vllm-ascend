@@ -43,6 +43,61 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.tree_race import C2_ENABLED as _A5_C2_ENABLED, c2_proj as _a5_c2_proj
+_A5_IDLE_DP_ZERO_ATTN = os.environ.get("VLLM_ASCEND_A5_IDLE_DP_ZERO_ATTN", "0").strip() == "1"
+_A5_TREE_DSA_OVERLAP = os.environ.get("VLLM_ASCEND_A5_TREE_DSA_OVERLAP", "0").strip() == "1"
+_STATIC_SMLA_META = os.environ.get("VLLM_ASCEND_STATIC_SMLA_META", "0").strip() == "1"
+_A5_TREE_SKIP_LINEAR_METADATA = os.environ.get("VLLM_ASCEND_A5_TREE_SKIP_LINEAR_METADATA", "0").strip() == "1"
+
+import threading as _a5_smla_threading
+
+_A5_SMLA_PERMANENT_CACHE: dict[tuple, tuple] = {}
+_A5_SMLA_CACHE_LOCK = _a5_smla_threading.RLock()
+
+
+def _a5_smla_cache_key(n: int, device, query_start_loc: torch.Tensor) -> tuple:
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.npu.current_device()
+    return ("a5_smla_static_v1", idx, int(n), 1, query_start_loc.dtype, False)
+
+
+def _a5_smla_is_capturing() -> bool:
+    fn = getattr(torch.npu, "is_current_stream_capturing", None)
+    return bool(fn()) if fn is not None else False
+
+
+@torch.no_grad()
+def prewarm_a5_smla_metadata(attn, n: int, n_req: int, query_start_loc: torch.Tensor, device):
+    if not _STATIC_SMLA_META or n_req != 1:
+        return None
+    key = _a5_smla_cache_key(n, device, query_start_loc)
+    idx = key[1]
+    if _a5_smla_is_capturing():
+        raise RuntimeError(f"SMLA prewarm called during ACLGraph capture: {key}")
+    with _A5_SMLA_CACHE_LOCK:
+        entry = _A5_SMLA_PERMANENT_CACHE.get(key)
+        if entry is not None:
+            return entry[2]
+        actual = query_start_loc.detach().cpu().tolist()
+        if actual != [0, int(n)]:
+            raise ValueError(f"BS=1 static SMLA requires [0, {n}], got {actual}")
+        perm_dev = torch.device("npu", idx)
+        dummy_len = torch.zeros((int(n), 1), dtype=torch.int32, device=perm_dev)
+        canonical_qsl = torch.tensor([0, int(n)], dtype=query_start_loc.dtype, device=perm_dev)
+        metadata = attn.packed_cache_ops.build_smla_metadata(dummy_len, canonical_qsl, split_kv=False)
+        torch.npu.current_stream().synchronize()
+        _A5_SMLA_PERMANENT_CACHE[key] = (dummy_len, canonical_qsl, metadata)
+        return metadata
+
+
+def _get_a5_static_smla_metadata(attn, n: int, n_req: int, query_start_loc: torch.Tensor, device):
+    key = _a5_smla_cache_key(n, device, query_start_loc)
+    entry = _A5_SMLA_PERMANENT_CACHE.get(key)
+    if entry is not None:
+        return entry[2]
+    if _a5_smla_is_capturing():
+        raise RuntimeError(f"STATIC_SMLA_META cache miss during ACLGraph capture: {key}")
+    return prewarm_a5_smla_metadata(attn, n, n_req, query_start_loc, device)
 from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
@@ -79,7 +134,12 @@ def _a5_table_rows(shared, table, n_req):
 
 
 def _a5_write_slots(plan, workspace, alloc, ratio, enabled):
-    from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import build_a5_scratch_write_slots
+    from vllm_ascend.ops.triton.spec_decode.tree.a5_packed_pages import (
+        _W3_REUSE_SCRATCH_SLOTS,
+        build_a5_scratch_write_slots,
+        get_or_build_w3_scratch_slots,
+        make_w3_static_slot_key,
+    )
 
     shared = plan["query_metadata"]
     # The cursor advances per backing storage, including aliased SWA/long
@@ -88,8 +148,29 @@ def _a5_write_slots(plan, workspace, alloc, ratio, enabled):
         key = ("a5_slots", ratio, alloc.storage_block_size, alloc.req_pages_cpu, alloc.req_lane_offsets_cpu)
         if key in shared:
             return shared[key]
-    kind = "a5_swa" if ratio == 0 else "a5_long"
     n, device = plan["n"], plan["start"].device
+    if _W3_REUSE_SCRATCH_SLOTS and ratio != 2 and device.type == "npu":
+        static_key = make_w3_static_slot_key(
+            device_idx=device.index if device.index is not None else torch.npu.current_device(),
+            n=n,
+            n_req=plan["n_req"],
+            storage_bs=alloc.storage_block_size,
+            ratio=ratio,
+            req_pages_cpu=alloc.req_pages_cpu,
+            req_lane_offsets_cpu=alloc.req_lane_offsets_cpu,
+            qsl_cpu=plan.get("req_cu"),
+        )
+        if static_key is not None:
+            def _build_private():
+                f_out = torch.empty((n,), dtype=torch.int64, device=device)
+                c_out = torch.empty((n, 2), dtype=torch.int32, device=device)
+                return build_a5_scratch_write_slots(plan, alloc, ratio, flat_out=f_out, coords_out=c_out)
+
+            flat, coords = get_or_build_w3_scratch_slots(key=static_key, build=_build_private)
+            if enabled:
+                shared[key] = flat, coords
+            return flat, coords
+    kind = "a5_swa" if ratio == 0 else "a5_long"
     flat = workspace.buffers.acquire(kind + "_flat", (n,), torch.int64, device)
     coords = workspace.buffers.acquire(kind + "_coords", (n, 2), torch.int32, device)
     build_a5_scratch_write_slots(plan, alloc, ratio, flat_out=flat, coords_out=coords)
@@ -466,6 +547,73 @@ class AscendDSAV41Impl:
         q, qr = cls._project_q(attn, hidden_states, cos, sin)
         return q, qr, cls._project_kv(attn, hidden_states, cos, sin)
 
+    def _multistream_tree_preprocess_a5(
+        self, attn, hidden, cos, sin, swa_cache, flat_slots, write_swa
+    ):
+        if not write_swa:
+            q, qr = self._project_q(attn, hidden, cos, sin)
+            return q.to(hidden.dtype), qr, None, None
+
+        main_stream = torch.npu.current_stream()
+        aux_stream = dsv4_dsa_overlap_stream()
+        v1_impl = attn.dsa_attn.dsa_attn.impl
+        wq_a, wkv, wq_b = v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b
+        n = hidden.shape[0]
+
+        share_quant = (
+            type(wq_a._quant_method) is type(wkv._quant_method)
+            and wq_a._has_communication == wkv._has_communication
+        )
+
+        # Part 1: Share input quantization whenever compatible.
+        q_quant, q_scale = wq_a.quantize(hidden)
+        kv_quant_done = None
+        if share_quant:
+            kv_quant, kv_scale = q_quant, q_scale
+        else:
+            q_quant_done = main_stream.record_event()
+            with npu_stream_switch(aux_stream):
+                aux_stream.wait_event(q_quant_done)
+                kv_quant, kv_scale = wkv.quantize(hidden)
+                kv_quant_done = aux_stream.record_event()
+
+        q_a = wq_a.matmul(q_quant, q_scale, bias=attn.wq_a.bias)
+
+        # Part 2: Q norm/quant overlaps KV matmul.
+        part2_start = main_stream.record_event()
+        if kv_quant_done is not None:
+            main_stream.wait_event(kv_quant_done)
+
+        with npu_stream_switch(aux_stream):
+            aux_stream.wait_event(part2_start)
+            kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+            kv_matmul_done = aux_stream.record_event()
+
+        qr = attn.q_norm(q_a)
+        q_b_quant, q_b_scale = wq_b.quantize(qr)
+
+        # Part 3: Q_b matmul and Q RoPE overlap KV norm, RoPE and SWA write.
+        part3_start = main_stream.record_event()
+        main_stream.wait_event(kv_matmul_done)
+
+        with npu_stream_switch(aux_stream):
+            aux_stream.wait_event(part3_start)
+            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+            self._apply_rotary(attn, kv, cos, sin)
+            attn.packed_cache_ops.write_attention_cache(
+                swa_cache, flat_slots, kv.view(n, attn.head_dim), kind="win"
+            )
+            aux_done = aux_stream.record_event()
+
+        q = wq_b.matmul(
+            q_b_quant, q_b_scale, bias=attn.wq_b.bias
+        ).unflatten(-1, (-1, attn.head_dim))
+        self._apply_rotary(attn, q, cos, sin)
+        q = q.to(hidden.dtype)
+
+        aux_keepalive = (kv_quant, kv_scale, kv, flat_slots, cos, sin)
+        return q, qr, aux_done, aux_keepalive
+
     def _update_caches(self, attn, hidden_states, metadata):
         if hidden_states.shape[0] == 0:
             return
@@ -659,8 +807,11 @@ class AscendDSAV41Impl:
             # Finish the input cast before query quantization starts on the
             # auxiliary stream, so the WKV matmul can overlap that quantization.
             self._quantize_indexer_query(attn, prepared_indexer, metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
+            if _A5_C2_ENABLED and compressor.wkv.bias is None and compressor.wgate.bias is None:
+                kv, score = _a5_c2_proj(hidden_states_fp32, compressor.wkv.weight, compressor.wgate.weight)
+            else:
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
             latent = compressor.pool_projected(kv, score, state_metadata)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
@@ -733,6 +884,12 @@ class AscendDSAV41Impl:
             topk_lengths=(None if shared.topk_lengths is None else shared.topk_lengths[: hidden_states.shape[0]]),
             indices_output=shared.topk_indices[: hidden_states.shape[0]],
         )
+        if _A5_IDLE_DP_ZERO_ATTN and shared.topk_lengths is not None:
+            from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+            _attn_scale = get_a5_idle_dp_attn_scale(hidden_states.device)
+            if _attn_scale is not None:
+                _n_sel = hidden_states.shape[0]
+                shared.topk_lengths[:_n_sel].mul_(_attn_scale)
         # An empty long-context cache does not write the stable output buffer.
         if selected.shape[1] == 0:
             shared.topk_indices[: selected.shape[0]].fill_(-1)
@@ -870,9 +1027,13 @@ class AscendDSAV41Impl:
             n_req = plan["n_req"]
             ring_block_ids = metadata.compressor.state.block_table[:n_req, 0].contiguous()
             x = hidden.float()
+            if _A5_C2_ENABLED and compressor.wkv.bias is None and compressor.wgate.bias is None:
+                c2_kv, c2_score = _a5_c2_proj(x, compressor.wkv.weight, compressor.wgate.weight)
+            else:
+                c2_kv, c2_score = compressor.wkv(x), compressor.wgate(x)
             latent, _ = compressor.pool_projected_tree(
-                compressor.wkv(x),
-                compressor.wgate(x),
+                c2_kv,
+                c2_score,
                 layout["parents"][:n_req].contiguous(),
                 layout["depths"][:n_req].contiguous(),
                 plan["req_ids"],
@@ -999,9 +1160,13 @@ class AscendDSAV41Impl:
                 ring_block_ids = ring_table[:n_req, 0].contiguous()
                 parents, depths = layout["parents"][:n_req].contiguous(), layout["depths"][:n_req].contiguous()
             x = hidden.float()
+            if _A5_C2_ENABLED and compressor.wkv.bias is None and compressor.wgate.bias is None:
+                c2_kv, c2_score = _a5_c2_proj(x, compressor.wkv.weight, compressor.wgate.weight)
+            else:
+                c2_kv, c2_score = compressor.wkv(x), compressor.wgate(x)
             latent, _ = compressor.pool_projected_tree(
-                compressor.wkv(x),
-                compressor.wgate(x),
+                c2_kv,
+                c2_score,
                 parents,
                 depths,
                 plan["req_ids"],
@@ -1092,7 +1257,32 @@ class AscendDSAV41Impl:
         if not plan["hidden_slice_ok"]:
             hidden = hidden.index_select(0, plan["hidden_ids"])
         cos, sin = metadata.rope(attn.rotary_emb.layername, n)
-        q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
+
+        use_tree_overlap = False
+        if _A5_TREE_DSA_OVERLAP and getattr(self, "multistream_dsv4_dsa_overlap", False):
+            v1_impl = getattr(
+                getattr(getattr(attn, "dsa_attn", None), "dsa_attn", None),
+                "impl",
+                None,
+            )
+            use_tree_overlap = (
+                v1_impl is not None
+                and hasattr(v1_impl, "cv_wq_a")
+                and hasattr(v1_impl, "cv_wkv")
+                and hasattr(v1_impl, "cv_wq_b")
+                and all(
+                    callable(getattr(proj, "quantize", None))
+                    and callable(getattr(proj, "matmul", None))
+                    for proj in (v1_impl.cv_wq_a, v1_impl.cv_wkv, v1_impl.cv_wq_b)
+                )
+                and all(
+                    hasattr(proj, "_quant_method") and hasattr(proj, "_has_communication")
+                    for proj in (v1_impl.cv_wq_a, v1_impl.cv_wkv)
+                )
+            )
+
+        if not use_tree_overlap:
+            q, qr, kv = self._project_q_kv(attn, hidden, cos, sin)
 
         # 1. SWA packed scratch plane (MXFP8, 544B/row)
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache[0]
@@ -1107,11 +1297,28 @@ class AscendDSAV41Impl:
             plan, swa_cache, swa_plane_key, swa_bs, scratch_base=scratch_base
         )
         swa_written = plan.setdefault("a5_written_planes", set())
-        if swa_plane_key not in swa_written:
+        write_swa = swa_plane_key not in swa_written
+        flat_slots = None
+        if write_swa:
             flat_slots, _ = _a5_write_slots(plan, workspace, swa_alloc, 0, enabled)
+
+        if use_tree_overlap:
+            q, qr, aux_done, aux_keepalive = self._multistream_tree_preprocess_a5(
+                attn, hidden, cos, sin, swa_cache, flat_slots, write_swa
+            )
+            w_swa = int(metadata.swa.block_table.shape[1])
+            ori_bt = _a5_verify_table(
+                plan, workspace, metadata.swa.block_table, swa_alloc, "a5_swa_bt", enabled
+            )
+            if aux_done is not None:
+                torch.npu.current_stream().wait_event(aux_done)
+            del aux_keepalive
+        elif write_swa:
             attn.packed_cache_ops.write_attention_cache(
                 swa_cache, flat_slots, kv.view(n, attn.head_dim), kind="win"
             )
+
+        if write_swa:
             chain_pack.register_a5_scratch_commit(
                 swa_cache,
                 swa_alloc,
@@ -1122,18 +1329,27 @@ class AscendDSAV41Impl:
             )
             swa_written.add(swa_plane_key)
 
-        w_swa = int(metadata.swa.block_table.shape[1])
-        ori_bt = _a5_verify_table(plan, workspace, metadata.swa.block_table, swa_alloc, "a5_swa_bt", enabled)
+        if not use_tree_overlap:
+            w_swa = int(metadata.swa.block_table.shape[1])
+            ori_bt = _a5_verify_table(
+                plan, workspace, metadata.swa.block_table, swa_alloc, "a5_swa_bt", enabled
+            )
 
         ori_key = ("a5_ori_idx", w_swa, swa_alloc.lane_stride, swa_bs, attn.window_size)
         if ori_key not in shared:
-            shared[ori_key] = build_a5_tree_ori_indices(
+            _ori_indices, _ori_lengths = build_a5_tree_ori_indices(
                 plan,
                 w_swa,
                 swa_alloc.lane_stride,
                 storage_bs=swa_bs,
                 window_size=attn.window_size,
             )
+            if _A5_IDLE_DP_ZERO_ATTN:
+                from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+                _attn_scale = get_a5_idle_dp_attn_scale(q.device)
+                if _attn_scale is not None:
+                    _ori_lengths = _ori_lengths * _attn_scale
+            shared[ori_key] = (_ori_indices, _ori_lengths)
         ori_indices, ori_lengths = shared[ori_key]
 
         # 2. Optional Long-Context (C2 / C1) packed scratch plane + MXFP4 Indexer
@@ -1146,7 +1362,7 @@ class AscendDSAV41Impl:
                 )
             cmp_cache, idx_caches, long_alloc, cmp_bt, w_cmp = shared[source_key]
             if self.role.is_index_source:
-                shared["a5_long_sel"] = attn.indexer.select_tree_a5(
+                _cmp_indices, _cmp_lengths = attn.indexer.select_tree_a5(
                     hidden,
                     qr,
                     cos,
@@ -1159,16 +1375,29 @@ class AscendDSAV41Impl:
                     self.topology,
                     plan,
                 )
+                if _A5_IDLE_DP_ZERO_ATTN and _cmp_lengths is not None:
+                    from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+                    _attn_scale = get_a5_idle_dp_attn_scale(q.device)
+                    if _attn_scale is not None:
+                        _cmp_lengths = _cmp_lengths * _attn_scale
+                shared["a5_long_sel"] = (_cmp_indices, _cmp_lengths)
             cmp_indices, cmp_lengths = shared["a5_long_sel"]
 
         # 3. Single-pass Dual-KV mixed_quant_sparse_flash_mla (split_kv=False shared metadata)
         smla_key = ("a5_smla_meta", n, n_req)
-        if smla_key not in shared:
-            dummy_len = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
-            shared[smla_key] = attn.packed_cache_ops.build_smla_metadata(
-                dummy_len, plan["query_start_loc"], split_kv=False
-            )
-        smla_meta = shared[smla_key]
+        if _STATIC_SMLA_META and n_req == 1:
+            if smla_key not in shared:
+                shared[smla_key] = _get_a5_static_smla_metadata(
+                    attn, n, n_req, plan["query_start_loc"], q.device
+                )
+            smla_meta = shared[smla_key]
+        else:
+            if smla_key not in shared:
+                dummy_len = torch.zeros((n, 1), dtype=torch.int32, device=q.device)
+                shared[smla_key] = attn.packed_cache_ops.build_smla_metadata(
+                    dummy_len, plan["query_start_loc"], split_kv=False
+                )
+            smla_meta = shared[smla_key]
 
         result, _ = packaged_ops.mixed_quant_sparse_flash_mla(
             q,
@@ -1793,10 +2022,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         fast_build=False,
         **kwargs,
     ):
-        if not kwargs.pop("tree_phase_build", False):
+        tree_phase_build = kwargs.pop("tree_phase_build", False)
+        _tree_layout = None
+        if not tree_phase_build:
             from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
 
-            mixed = (chain_pack._LAYOUT or {}).get("mixed_batch")
+            _tree_layout = chain_pack._LAYOUT
+            mixed = (_tree_layout or {}).get("mixed_batch")
             if mixed is not None:
                 return self._build_mixed_tree_metadata(
                     common_prefix_len, common_attn_metadata, mixed, fast_build, kwargs
@@ -1837,6 +2069,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         seq_lens = coordinates["seq_lens"]
         positions = coordinates["positions"]
         full_graph_mode = bool(kwargs.get("full_graph_mode", False))
+        skip_linear = (
+            _A5_TREE_SKIP_LINEAR_METADATA
+            and not tree_phase_build
+            and self._uses_a5_packed_cache
+            and _tree_layout is not None
+            and not _tree_layout.get("mixed_batch")
+            and (not kwargs.get("for_capture", False) or bool(_tree_layout.get("a5_precapture", False)))
+            and coordinates["num_prefills"] == 0
+            and bool(getattr(common, "causal", True))
+            and common.slot_mapping is not None
+            and common.slot_mapping.device.type == "npu"
+        )
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = cache_kind in {"long_kv", "index_k"}
@@ -1844,6 +2088,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             # State writes use ring ownership metadata; this buffer stays PAD.
             slots = self._slot_mapping[:num_input_tokens]
             flat_slots = None
+        elif skip_linear:
+            # Pure A5 tree consumes private packed-page tail slots; keep
+            # pre-allocated metadata views stable without linear slot-map launches.
+            slots = self._slot_mapping_2d[:num_input_tokens]
+            flat_slots = self._flat_slot_mapping[:num_input_tokens]
         else:
             # Scope ``shared`` to one framework KV cache group in the model
             # runner. Long KV and Indexer builders with the same physical
@@ -2001,18 +2250,22 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             and self._a5_causal_swa_indices is not None
             and positions is not None
         ):
-            cache_key = f"a5-causal-swa:w{window_size}"
-            cached_window = batch_shared.get(cache_key)
-            if cached_window is None:
-                assert self._device_backend is not None
-                cached_window = self._device_backend.build_window_indices(
-                    positions[:num_input_tokens],
-                    window_size,
-                    indices_output=self._a5_causal_swa_indices[:num_input_tokens],
-                    lengths_output=self._a5_causal_swa_lengths[:num_input_tokens],
-                )
-                batch_shared[cache_key] = cached_window
-            ori_sparse_indices, ori_topk_length = cached_window
+            if skip_linear:
+                ori_sparse_indices = self._a5_causal_swa_indices[:num_input_tokens]
+                ori_topk_length = self._a5_causal_swa_lengths[:num_input_tokens]
+            else:
+                cache_key = f"a5-causal-swa:w{window_size}"
+                cached_window = batch_shared.get(cache_key)
+                if cached_window is None:
+                    assert self._device_backend is not None
+                    cached_window = self._device_backend.build_window_indices(
+                        positions[:num_input_tokens],
+                        window_size,
+                        indices_output=self._a5_causal_swa_indices[:num_input_tokens],
+                        lengths_output=self._a5_causal_swa_lengths[:num_input_tokens],
+                    )
+                    batch_shared[cache_key] = cached_window
+                ori_sparse_indices, ori_topk_length = cached_window
         if ori_topk_length is None and ori_sparse_indices is not None and noncausal:
             ori_topk_length = (ori_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)
 

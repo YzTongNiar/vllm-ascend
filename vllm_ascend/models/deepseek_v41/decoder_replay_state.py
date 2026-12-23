@@ -217,6 +217,15 @@ class DecoderReplayState:
                 trim_requests = np.zeros(num_reqs, dtype=np.bool_)
             kept_lens = np.where(trim_requests, np.minimum(query_lens, self.layers.window), query_lens)
             trims = bool((kept_lens < query_lens).any())
+            if trims:
+                from vllm_ascend.worker.v2.spec_decode.tree import chain_pack
+
+                # Mixed tree phases index the original, uncompacted token rows.
+                # Preserve those rows before participating in DP agreement.
+                if (chain_pack._LAYOUT or {}).get("mixed_batch") is not None:
+                    trim_requests.fill(False)
+                    kept_lens[:] = query_lens
+                    trims = False
             replay_inputs = inputs
         else:
             kept_lens, num_padded, replay_start = pcp_replay
@@ -278,6 +287,7 @@ class DecoderReplayState:
                 query_start_loc_cpu=torch.from_numpy(offsets),
                 seq_lens=batch.seq_lens[:num_reqs],
                 seq_lens_cpu=torch.from_numpy(batch.seq_lens_np[:num_reqs]),
+                seq_lens_cpu_upper_bound=torch.from_numpy(batch.seq_lens_np[:num_reqs]),
                 num_reqs=num_reqs,
                 num_actual_tokens=self.num_actual_tokens,
                 num_input_tokens=self.num_tokens,

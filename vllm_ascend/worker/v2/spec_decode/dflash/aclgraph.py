@@ -147,6 +147,10 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
             desc.num_reqs,
             self.speculator.input_batch.seq_lens_cpu_upper_bound,
         )
+        from vllm_ascend.ascend_forward_context import apply_a5_idle_dp_mc2_mask, apply_a5_idle_dp_zero_attn
+        is_draft_dummy = bool(getattr(self.speculator, "_a5_draft_dummy_step", False))
+        apply_a5_idle_dp_mc2_mask(num_tokens, is_draft_dummy)
+        apply_a5_idle_dp_zero_attn(is_draft_dummy)
         if use_updatable_graph(attn_backend):
             return self._updatable_graph_replay(desc, draft_attn_metadatas)
         else:

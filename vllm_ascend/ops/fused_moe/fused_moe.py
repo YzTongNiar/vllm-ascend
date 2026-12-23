@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm_ascend.ops.tree_race import router_gate as _a5_router_gate
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -401,7 +402,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # Gates without pre-cast FP32 weights keep their registered forward
         # path and its dtype semantics.
         if hasattr(gate, "weight_fp32"):
-            return F.linear(router_input, gate.weight_fp32)
+            return _a5_router_gate(router_input, gate.weight_fp32)
         gate_out = gate(router_input)
         return gate_out[0] if isinstance(gate_out, tuple) else gate_out
 
@@ -426,7 +427,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # AscendUnquantizedLinearMethod normally pre-casts the weight so the
         # hot path only needs to materialize the FP32 activation when required.
         router_input = router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
-        return F.linear(router_input, gate.weight_fp32)
+        return _a5_router_gate(router_input, gate.weight_fp32)
 
     def _prepare_shared_for_router_overlap(
         self,

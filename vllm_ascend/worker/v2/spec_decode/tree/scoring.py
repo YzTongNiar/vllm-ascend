@@ -14,8 +14,19 @@ def _op_b_enabled():
     return os.environ.get("VLLM_ASCEND_TREE_A5_OP_B", "1") == "1"
 
 
+_A5_TOPK_LSE_V2 = os.environ.get("VLLM_ASCEND_TREE_TOPK_LSE_V2", "0").strip() == "1"
+_W3_MARKOV_FUSE = os.environ.get("VLLM_ASCEND_A5_TREE_MARKOV_FUSE", "0").strip() == "1"
+
+
 def select_candidates(logits, width, *, keep_origin_chain=False):
     """Full-vocabulary normalized edge scores; IDs remain in the input vocab."""
+    if _A5_TOPK_LSE_V2 and logits.device.type == "npu":
+        from vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2 import (
+            select_candidates_topk_lse_v2,
+        )
+        return select_candidates_topk_lse_v2(
+            logits, width, keep_origin_chain=keep_origin_chain
+        )
     mode = os.getenv("VLLM_TREE_P1_SCORE_MODE", "off")
     if mode != "off" and logits.device.type == "npu":
         from vllm_ascend.ops.triton.spec_decode.tree.fused_tree_ops import (
@@ -103,8 +114,36 @@ class MarkovScorer(IndependentScorer):
         logits = ctx.logits[:, depth_slot].unsqueeze(1)
         if self.model is not None:
             emb = self.model.markov_embed(ctx.frontier_tokens)
-            bias = self.model.markov_bias(emb.reshape(-1, emb.shape[-1]))
-            logits = logits + bias.view(*emb.shape[:-1], -1)
+            emb_2d = emb.reshape(-1, emb.shape[-1])
+            used_fused = False
+            if _W3_MARKOV_FUSE and logits.ndim == 3 and logits.shape[0] == 1 and logits.shape[1] == 1:
+                inner = getattr(self.model, "model", None)
+                head = getattr(inner, "markov_head", None) if inner is not None else None
+                w2 = getattr(head, "markov_w2", None) if head is not None else None
+                lp = getattr(self.model, "logits_processor", None)
+                w2_w = getattr(w2, "weight", None)
+                if (
+                    w2 is not None
+                    and getattr(w2, "bias", False) is None
+                    and getattr(lp, "scale", None) == 1.0
+                    and getattr(lp, "soft_cap", None) is None
+                    and isinstance(w2_w, torch.Tensor)
+                    and w2_w.ndim == 2
+                    and w2_w.dtype == torch.bfloat16
+                    and emb_2d.dtype == torch.bfloat16
+                    and logits.dtype == torch.bfloat16
+                    and emb_2d.is_contiguous()
+                    and logits.stride(-1) == 1
+                    and w2_w.shape[0] == logits.shape[-1]
+                    and w2_w.shape[1] == emb_2d.shape[1]
+                    and w2_w.device == emb_2d.device
+                    and logits.device == emb_2d.device
+                ):
+                    logits = F.linear(emb_2d, w2_w, logits[0, 0]).view(*emb.shape[:-1], -1)
+                    used_fused = True
+            if not used_fused:
+                bias = self.model.markov_bias(emb_2d)
+                logits = logits + bias.view(*emb.shape[:-1], -1)
         scores, ids, origin = select_candidates(logits, state.width, keep_origin_chain=keep_origin_chain)
         if self.model is not None:
             ids = self.model.map_draft_to_target(ids)

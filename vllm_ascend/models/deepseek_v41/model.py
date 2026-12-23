@@ -47,6 +47,28 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
 )
 from vllm.model_executor.models.utils import PPMissingLayer, is_pp_missing_parameter, make_layers, maybe_prefix
+from vllm_ascend.ops.tree_race import router_gate as _a5_router_gate
+import os as _os
+from vllm.utils.torch_utils import direct_register_custom_op as _direct_register_custom_op
+
+_A5_FIX_MTP_COPY = _os.environ.get("VLLM_ASCEND_A5_FIX_MTP_COPY", "0").strip() == "1"
+
+
+def _a5_copy_mtp_hidden_rows(dst: torch.Tensor, src: torch.Tensor) -> None:
+    dst[: src.shape[0]].copy_(src)
+
+
+def _a5_copy_mtp_hidden_rows_fake(dst: torch.Tensor, src: torch.Tensor) -> None:
+    return None
+
+
+_direct_register_custom_op(
+    op_name="a5_copy_mtp_hidden_rows",
+    op_func=_a5_copy_mtp_hidden_rows,
+    mutates_args=["dst"],
+    fake_impl=_a5_copy_mtp_hidden_rows_fake,
+)
+
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import EngramLayout
@@ -294,7 +316,7 @@ class DeepseekV41MoE(nn.Module):
         else:
             # router_logits: (num_tokens, n_experts)
             router_input = hidden_states.float() if hidden_states_fp32 is None else hidden_states_fp32
-            router_logits = F.linear(router_input, self.gate.weight)
+            router_logits = _a5_router_gate(router_input, self.gate.weight)
             fused_moe_out = self.experts(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -1635,7 +1657,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
                 pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
             num_tokens = hidden_states.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+            if _A5_FIX_MTP_COPY:
+                torch.ops.vllm.a5_copy_mtp_hidden_rows(self._mtp_hidden_buffer, hidden_states.flatten(1))
+            else:
+                self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
         if use_sequence_parallel and self._mtp_hidden_buffer is None:

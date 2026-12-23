@@ -17,10 +17,80 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
 from vllm.triton_utils import tl, triton
+
+
+_W3_REUSE_SCRATCH_SLOTS = os.environ.get("VLLM_ASCEND_A5_TREE_REUSE_SCRATCH_SLOTS", "0").strip() == "1"
+_W3_STATIC_SLOT_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_W3_STATIC_SLOT_LOCK = threading.RLock()
+
+
+def _w3_is_capturing() -> bool:
+    fn = getattr(torch.npu, "is_current_stream_capturing", None)
+    if fn is None:
+        return True
+    return bool(fn())
+
+
+def make_w3_static_slot_key(
+    *,
+    device_idx: int,
+    n: int,
+    n_req: int,
+    storage_bs: int,
+    ratio: int,
+    req_pages_cpu: tuple[int, ...],
+    req_lane_offsets_cpu: tuple[int, ...],
+    qsl_cpu,
+) -> tuple | None:
+    if not _W3_REUSE_SCRATCH_SLOTS:
+        return None
+    if ratio == 2 or n <= 0 or n_req <= 0 or storage_bs <= 0:
+        return None
+    if not isinstance(qsl_cpu, (tuple, list)) or len(qsl_cpu) != n_req + 1:
+        return None
+    qsl_t = tuple(int(v) for v in qsl_cpu)
+    if qsl_t[0] != 0 or qsl_t[-1] != n:
+        return None
+    if len(req_pages_cpu) != n_req or len(req_lane_offsets_cpu) != n_req:
+        return None
+    return (device_idx, n, n_req, storage_bs, req_pages_cpu, req_lane_offsets_cpu, qsl_t)
+
+
+def get_or_build_w3_scratch_slots(
+    *,
+    key: tuple | None,
+    build: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if key is None:
+        return build()
+    cached = _W3_STATIC_SLOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if _w3_is_capturing():
+        return build()
+    with _W3_STATIC_SLOT_LOCK:
+        cached = _W3_STATIC_SLOT_CACHE.get(key)
+        if cached is not None:
+            return cached
+        flat_slots, coords_2d = build()
+        device_idx = key[0]
+        if (
+            flat_slots.device.type != "npu"
+            or coords_2d.device.type != "npu"
+            or flat_slots.device.index != device_idx
+            or coords_2d.device.index != device_idx
+        ):
+            return flat_slots, coords_2d
+        torch.npu.current_stream(device_idx).synchronize()
+        result = (flat_slots, coords_2d)
+        _W3_STATIC_SLOT_CACHE[key] = result
+        return result
 
 
 def _op_a_enabled() -> bool:
