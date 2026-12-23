@@ -341,7 +341,12 @@ def invalidate_a5_idle_dp_mc2_mask() -> None:
         _A5_MC2_MASK_OWNER = None
 
 
-def apply_a5_idle_dp_mc2_mask(num_tokens: int, is_dummy: bool) -> None:
+def apply_a5_idle_dp_mc2_mask(
+    num_tokens: int,
+    is_dummy: bool,
+    *,
+    active_tokens: int | None = None,
+) -> None:
     global _A5_MC2_MASK_STATE, _A5_MC2_MASK_STREAM, _A5_MC2_MASK_OWNER
     idle_n = _get_a5_idle_dp_mc2_active()
     if idle_n < 0 or num_tokens <= 0:
@@ -355,8 +360,16 @@ def apply_a5_idle_dp_mc2_mask(num_tokens: int, is_dummy: bool) -> None:
         raise RuntimeError("MC2 reserved mask must be a 1-D bool tensor")
     if num_tokens > reserved.numel():
         raise RuntimeError(f"MC2 mask overflow: num_tokens={num_tokens} capacity={reserved.numel()}")
+    if is_dummy:
+        k = min(max(idle_n, 0), num_tokens)
+    elif active_tokens is None:
+        k = num_tokens
+    else:
+        k = int(active_tokens)
+    if not 0 <= k <= num_tokens:
+        raise RuntimeError(f"Invalid MC2 active_tokens={k} for num_tokens={num_tokens}")
     capturing = torch.npu.is_current_stream_capturing()
-    state = (reserved.data_ptr(), int(num_tokens), bool(is_dummy), int(idle_n))
+    state = (reserved.data_ptr(), int(num_tokens), bool(is_dummy), int(k))
     stream_id = int(torch.npu.current_stream(reserved.device).npu_stream)
     with _A5_MC2_MASK_LOCK:
         if (
@@ -371,14 +384,10 @@ def apply_a5_idle_dp_mc2_mask(num_tokens: int, is_dummy: bool) -> None:
         _A5_MC2_MASK_STREAM = None
         _A5_MC2_MASK_OWNER = None
         mask = reserved[:num_tokens]
-        if is_dummy:
-            k = min(idle_n, num_tokens)
-            if k > 0:
-                mask[:k].fill_(True)
-            if k < num_tokens:
-                mask[k:].fill_(False)
-        else:
-            mask.fill_(True)
+        if k > 0:
+            mask[:k].fill_(True)
+        if k < num_tokens:
+            mask[k:].fill_(False)
         if not capturing:
             _A5_MC2_MASK_STATE = state
             _A5_MC2_MASK_STREAM = stream_id

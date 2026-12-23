@@ -13,6 +13,7 @@ from dataclasses import fields, is_dataclass
 from math import prod
 
 _A5_TREE_REPLAY_FASTPATH = os.environ.get("VLLM_ASCEND_A5_TREE_REPLAY_FASTPATH", "0").strip() == "1"
+_A5_MC2_PARTIAL_TARGET = os.environ.get("VLLM_ASCEND_A5_MC2_PARTIAL_TARGET", "0").strip() == "1"
 
 import torch
 from vllm.logger import init_logger
@@ -691,7 +692,23 @@ class TreeTargetGraph:
             self._stage_target(layout)
         from vllm_ascend.ascend_forward_context import apply_a5_idle_dp_mc2_mask, apply_a5_idle_dp_zero_attn
         _is_dummy = bool(getattr(self.runner, "_a5_dp_dummy_step", False))
-        apply_a5_idle_dp_mc2_mask(self.desc.num_tokens, _is_dummy)
+        _mc2_active_tokens = None
+        if not _is_dummy and _A5_MC2_PARTIAL_TARGET:
+            _n_real = len(layout["start_cpu"])
+            _qsl_cpu = layout.get("qsl_cpu")
+            if (
+                bool(layout.get("hidden_slice_ok", False))
+                and self.width > 0
+                and 0 < _n_real <= self.num_reqs
+                and self.desc.num_tokens == self.num_reqs * self.width
+                and _qsl_cpu is not None
+                and len(_qsl_cpu) >= _n_real + 1
+                and _qsl_cpu[0] == 0
+                and _qsl_cpu[_n_real] == _n_real * self.width
+                and all(_qsl_cpu[i + 1] - _qsl_cpu[i] == self.width for i in range(_n_real))
+            ):
+                _mc2_active_tokens = _n_real * self.width
+        apply_a5_idle_dp_mc2_mask(self.desc.num_tokens, _is_dummy, active_tokens=_mc2_active_tokens)
         apply_a5_idle_dp_zero_attn(_is_dummy)
         cp._LAYOUT, cp._PLAN = self.layout, self.plan
         self.plan["committed"] = False
