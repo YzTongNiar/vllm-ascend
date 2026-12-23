@@ -269,8 +269,13 @@ def _build_a5_fixed_tail_indices_kernel(
     Ancestors,
     ReqIds,
     Qsl,
+    NumNodes,
+    AttnScale,
     Indices,
     Lengths,
+    N_REQ: tl.constexpr,
+    HAS_NUM_NODES: tl.constexpr,
+    HAS_ATTN_SCALE: tl.constexpr,
     ANC_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
     RATIO: tl.constexpr,
@@ -284,6 +289,14 @@ def _build_a5_fixed_tail_indices_kernel(
     start = tl.load(Starts + row).to(tl.int32)
     depth = tl.load(Depths + row).to(tl.int32)
     req = tl.load(ReqIds + row).to(tl.int32)
+    valid = True
+    if HAS_NUM_NODES:
+        req_ok = (req >= 0) & (req < N_REQ)
+        nodes = tl.load(NumNodes + tl.where(req_ok, req, 0), mask=req_ok, other=0).to(tl.int32)
+        valid = req_ok & (nodes > 0)
+    if HAS_ATTN_SCALE:
+        active = tl.load(AttnScale).to(tl.int32) != 0
+        valid = valid & active
     q_begin = tl.load(Qsl + req).to(tl.int32)
     req_lane_off = (req % LANES_PER_PAGE) * LANE_STRIDE
 
@@ -294,13 +307,13 @@ def _build_a5_fixed_tail_indices_kernel(
         begin = tl.maximum(0, end - WIDTH)
     pos = begin + lane
     col = (pos + 1) * RATIO - 1 - start
-    is_tree = (pos >= prefix) & (pos < end)
+    is_tree = valid & (pos >= prefix) & (pos < end)
     safe_col = tl.where(is_tree, col, 0)
     anc_flat = tl.load(Ancestors + row * ANC_STRIDE + safe_col, mask=is_tree, other=0).to(tl.int32)
     anc_local = anc_flat - q_begin
     slot = tl.where(is_tree, TAIL_BASE + req_lane_off + anc_local, pos)
-    tl.store(Indices + row * WIDTH + lane, tl.where(pos < end, slot, -1))
-    tl.store(Lengths + row, tl.minimum(end - begin, WIDTH))
+    tl.store(Indices + row * WIDTH + lane, tl.where(valid & (pos < end), slot, -1))
+    tl.store(Lengths + row, tl.where(valid, tl.minimum(end - begin, WIDTH), 0))
 
 
 @triton.jit
@@ -310,9 +323,14 @@ def _fixed_tail_rows_kernel(
     Ancestors,
     ReqIds,
     Qsl,
+    NumNodes,
+    AttnScale,
     Indices,
     Lengths,
     N,
+    N_REQ: tl.constexpr,
+    HAS_NUM_NODES: tl.constexpr,
+    HAS_ATTN_SCALE: tl.constexpr,
     ANC_STRIDE: tl.constexpr,
     WIDTH: tl.constexpr,
     RATIO: tl.constexpr,
@@ -329,6 +347,14 @@ def _fixed_tail_rows_kernel(
     start = tl.load(Starts + row).to(tl.int32)
     depth = tl.load(Depths + row).to(tl.int32)
     req = tl.load(ReqIds + row).to(tl.int32)
+    valid = live
+    if HAS_NUM_NODES:
+        req_ok = live & (req >= 0) & (req < N_REQ)
+        nodes = tl.load(NumNodes + tl.where(req_ok, req, 0), mask=req_ok, other=0).to(tl.int32)
+        valid = req_ok & (nodes > 0)
+    if HAS_ATTN_SCALE:
+        active = tl.load(AttnScale).to(tl.int32) != 0
+        valid = valid & active
     root = tl.load(Qsl + req).to(tl.int32)
     base = TAIL_BASE + (req % LANES_PER_PAGE) * LANE_STRIDE - root
     end = start + depth + 1
@@ -339,14 +365,18 @@ def _fixed_tail_rows_kernel(
     begin = tl.maximum(0, end - WIDTH) if SWA else tl.full((ROWS,), 0, tl.int32)
     lane = tl.arange(0, BLOCK)
     pos = begin[:, None] + lane[None, :]
-    tree = (pos >= prefix[:, None]) & (pos < end[:, None])
+    tree = valid[:, None] & (pos >= prefix[:, None]) & (pos < end[:, None])
     col = (pos + 1) * RATIO - 1 - start[:, None]
     src = row[:, None] * ANC_STRIDE + tl.where(tree, col, 0)
     flat = tl.load(Ancestors + src, tree, other=0).to(tl.int32)
     slot = tl.where(tree, base[:, None] + flat, pos)
     dst = row[:, None] * WIDTH + tl.where(lane < WIDTH, lane, 0)[None, :]
-    tl.store(Indices + dst, tl.where(pos < end[:, None], slot, -1), live[:, None] & (lane[None, :] < WIDTH))
-    tl.store(Lengths + row, tl.minimum(end - begin, WIDTH), live)
+    tl.store(
+        Indices + dst,
+        tl.where(valid[:, None] & (pos < end[:, None]), slot, -1),
+        live[:, None] & (lane[None, :] < WIDTH),
+    )
+    tl.store(Lengths + row, tl.where(valid, tl.minimum(end - begin, WIDTH), 0), live)
 
 
 def build_a5_tree_ori_indices(
@@ -358,14 +388,21 @@ def build_a5_tree_ori_indices(
     window_size: int = 128,
     indices_out: torch.Tensor | None = None,
     lengths_out: torch.Tensor | None = None,
+    num_nodes: torch.Tensor | None = None,
+    attn_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build [T, 1, window_size] logical SWA indices + [T, 1] lengths for fixed-tail-column MLA."""
     n = plan["n"]
+    n_req = int(plan["n_req"])
     device = plan["start"].device
     if indices_out is None:
         indices_out = torch.empty((n, 1, window_size), dtype=torch.int32, device=device)
     if lengths_out is None:
         lengths_out = torch.empty((n, 1), dtype=torch.int32, device=device)
+    has_num_nodes = num_nodes is not None
+    has_attn_scale = attn_scale is not None
+    num_nodes_ptr = num_nodes if has_num_nodes else plan["start"]
+    attn_scale_ptr = attn_scale if has_attn_scale else plan["start"]
     if n and _op_a_enabled():
         block = triton.next_power_of_2(window_size)
         rows = 4 if block <= 128 else 2
@@ -375,9 +412,14 @@ def build_a5_tree_ori_indices(
             plan["ancestors"],
             plan["req_ids"],
             plan["query_start_loc"],
+            num_nodes_ptr,
+            attn_scale_ptr,
             indices_out,
             lengths_out,
             n,
+            N_REQ=n_req,
+            HAS_NUM_NODES=has_num_nodes,
+            HAS_ATTN_SCALE=has_attn_scale,
             ANC_STRIDE=plan["ancestors"].shape[1],
             WIDTH=window_size,
             RATIO=1,
@@ -395,8 +437,13 @@ def build_a5_tree_ori_indices(
             plan["ancestors"],
             plan["req_ids"],
             plan["query_start_loc"],
+            num_nodes_ptr,
+            attn_scale_ptr,
             indices_out,
             lengths_out,
+            N_REQ=n_req,
+            HAS_NUM_NODES=has_num_nodes,
+            HAS_ATTN_SCALE=has_attn_scale,
             ANC_STRIDE=plan["ancestors"].shape[1],
             WIDTH=window_size,
             RATIO=1,
@@ -418,16 +465,23 @@ def build_a5_tree_cmp_short_indices(
     topk: int = 512,
     indices_out: torch.Tensor | None = None,
     lengths_out: torch.Tensor | None = None,
+    num_nodes: torch.Tensor | None = None,
+    attn_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build [T, 1, topk] logical CMP indices + [T, 1] lengths for short-context fixed-tail-column MLA."""
     if ratio not in (1, 2):
         raise ValueError(f"Expected C1 or C2 ratio, got {ratio}")
     n = plan["n"]
+    n_req = int(plan["n_req"])
     device = plan["start"].device
     if indices_out is None:
         indices_out = torch.empty((n, 1, topk), dtype=torch.int32, device=device)
     if lengths_out is None:
         lengths_out = torch.empty((n, 1), dtype=torch.int32, device=device)
+    has_num_nodes = num_nodes is not None
+    has_attn_scale = attn_scale is not None
+    num_nodes_ptr = num_nodes if has_num_nodes else plan["start"]
+    attn_scale_ptr = attn_scale if has_attn_scale else plan["start"]
     if n:
         _build_a5_fixed_tail_indices_kernel[(n,)](
             plan["start"],
@@ -435,8 +489,13 @@ def build_a5_tree_cmp_short_indices(
             plan["ancestors"],
             plan["req_ids"],
             plan["query_start_loc"],
+            num_nodes_ptr,
+            attn_scale_ptr,
             indices_out,
             lengths_out,
+            N_REQ=n_req,
+            HAS_NUM_NODES=has_num_nodes,
+            HAS_ATTN_SCALE=has_attn_scale,
             ANC_STRIDE=plan["ancestors"].shape[1],
             WIDTH=topk,
             RATIO=ratio,

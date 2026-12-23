@@ -139,6 +139,8 @@ def _score_private_kernel(
     Ancestors,
     ReqIds,
     Qsl,
+    NumNodes,
+    AttnScale,
     Pages,
     Lanes,
     Q,
@@ -152,6 +154,9 @@ def _score_private_kernel(
     K_ROW,
     S_PAGE,
     S_ROW,
+    N_REQ: tl.constexpr,
+    HAS_NUM_NODES: tl.constexpr,
+    HAS_ATTN_SCALE: tl.constexpr,
     ANC_STRIDE: tl.constexpr,
     MAX_Q: tl.constexpr,
     RATIO: tl.constexpr,
@@ -164,6 +169,14 @@ def _score_private_kernel(
     start = tl.load(Starts + node).to(tl.int32)
     depth = tl.load(Depths + node).to(tl.int32)
     req = tl.load(ReqIds + node).to(tl.int32)
+    valid_req = True
+    if HAS_NUM_NODES:
+        req_ok = (req >= 0) & (req < N_REQ)
+        nodes = tl.load(NumNodes + tl.where(req_ok, req, 0), mask=req_ok, other=0).to(tl.int32)
+        valid_req = req_ok & (nodes > 0)
+    if HAS_ATTN_SCALE:
+        active = tl.load(AttnScale).to(tl.int32) != 0
+        valid_req = valid_req & active
     root = tl.load(Qsl + req).to(tl.int32)
     page = tl.load(Pages + req).to(tl.int64)
     lane = tl.load(Lanes + req).to(tl.int32)
@@ -173,7 +186,7 @@ def _score_private_kernel(
     a = tl.arange(0, BA)
     pos = start // RATIO + a
     col = (pos + 1) * RATIO - 1 - start
-    valid = (a < MAX_Q) & (col >= 0) & (col <= depth) & (col < ANC_STRIDE)
+    valid = valid_req & (a < MAX_Q) & (col >= 0) & (col <= depth) & (col < ANC_STRIDE)
     flat = tl.load(Ancestors + node * ANC_STRIDE + tl.where(valid, col, 0), valid, other=0).to(tl.int32)
     row = tl.where(valid, lane + flat - root, 0)
     out = node * MAX_Q + tl.where(a < MAX_Q, a, 0)
@@ -203,12 +216,18 @@ def _score_private_kernel(
 @triton.jit
 def _merge_private_kernel(
     Starts,
+    ReqIds,
+    NumNodes,
+    AttnScale,
     PrefixIds,
     PrefixScores,
     Slots,
     Scores,
     Selected,
     Lengths,
+    N_REQ: tl.constexpr,
+    HAS_NUM_NODES: tl.constexpr,
+    HAS_ATTN_SCALE: tl.constexpr,
     RATIO: tl.constexpr,
     MAX_Q: tl.constexpr,
     TOPK: tl.constexpr,
@@ -216,10 +235,19 @@ def _merge_private_kernel(
     node = tl.program_id(0)
     lane = tl.arange(0, TOPK)
     base = node * TOPK
+    req = tl.load(ReqIds + node).to(tl.int32)
+    valid_req = True
+    if HAS_NUM_NODES:
+        req_ok = (req >= 0) & (req < N_REQ)
+        nodes = tl.load(NumNodes + tl.where(req_ok, req, 0), mask=req_ok, other=0).to(tl.int32)
+        valid_req = req_ok & (nodes > 0)
+    if HAS_ATTN_SCALE:
+        active = tl.load(AttnScale).to(tl.int32) != 0
+        valid_req = valid_req & active
     prefix = tl.load(Starts + node).to(tl.int32) // RATIO
     ids = tl.load(PrefixIds + base + lane).to(tl.int32)
     values = tl.load(PrefixScores + base + lane).to(tl.float32)
-    valid = (ids >= 0) & (ids < prefix)
+    valid = valid_req & (ids >= 0) & (ids < prefix)
     ids = tl.where(valid, ids, -1)
     values = tl.where(valid, values, -float("inf"))
     for a in range(0, MAX_Q):
@@ -229,21 +257,21 @@ def _merge_private_kernel(
             low = tl.min(values, axis=0)
             # Select exactly one minimum even when many lanes are padding.
             first = tl.min(tl.where(values == low, lane, TOPK), axis=0)
-            replace = (lane == first) & (score > low)
+            replace = valid_req & (lane == first) & (score > low)
             values = tl.where(replace, score, values)
             ids = tl.where(replace, slot, ids)
 
-    live = (ids >= 0).to(tl.int32)
-    length = tl.sum(live, axis=0)
+    live = (valid_req & (ids >= 0)).to(tl.int32)
+    length = tl.where(valid_req, tl.sum(live, axis=0), 0)
     tl.store(Lengths + node, length)
     # MLA consumes the first length entries. Compact even non-trailing
     # invalid QLI winners, with a unique destination for every padding lane.
     if length < TOPK:
         rank = tl.cumsum(live, axis=0)
         dst = tl.where(live != 0, rank - 1, length + lane - rank)
-        tl.store(Selected + base + dst, ids)
+        tl.store(Selected + base + dst, tl.where(valid_req, ids, -1))
     else:
-        tl.store(Selected + base + lane, ids)
+        tl.store(Selected + base + lane, tl.where(valid_req, ids, -1))
 
 
 def merge_a5_tree_indexer_topk(
@@ -260,6 +288,8 @@ def merge_a5_tree_indexer_topk(
     s_cache: torch.Tensor,
     *,
     topk: int = 512,
+    num_nodes: torch.Tensor | None = None,
+    attn_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge prefix QLI/QSLI winners+scores with emitting private tree ancestors.
 
@@ -268,6 +298,7 @@ def merge_a5_tree_indexer_topk(
     fixed-tail-column verification block table.
     """
     n = plan["n"]
+    n_req = int(plan["n_req"])
     device = q_quant.device
     max_q = int(plan["max_q"])
     n_heads = int(q_quant.shape[1])
@@ -277,6 +308,11 @@ def merge_a5_tree_indexer_topk(
             torch.full((0, 1, topk), -1, dtype=torch.int32, device=device),
             torch.zeros((0, 1), dtype=torch.int32, device=device),
         )
+
+    has_num_nodes = num_nodes is not None
+    has_attn_scale = attn_scale is not None
+    num_nodes_ptr = num_nodes if has_num_nodes else plan["start"]
+    attn_scale_ptr = attn_scale if has_attn_scale else plan["start"]
 
     if (
         _op_a_enabled()
@@ -300,6 +336,8 @@ def merge_a5_tree_indexer_topk(
             plan["ancestors"],
             plan["req_ids"],
             plan["query_start_loc"],
+            num_nodes_ptr,
+            attn_scale_ptr,
             alloc.req_pages,
             alloc.req_lane_offsets,
             q_quant,
@@ -313,6 +351,9 @@ def merge_a5_tree_indexer_topk(
             k_cache.stride(1),
             s_cache.stride(0),
             s_cache.stride(1),
+            N_REQ=n_req,
+            HAS_NUM_NODES=has_num_nodes,
+            HAS_ATTN_SCALE=has_attn_scale,
             ANC_STRIDE=plan["ancestors"].shape[1],
             MAX_Q=max_q,
             RATIO=ratio,
@@ -323,12 +364,18 @@ def merge_a5_tree_indexer_topk(
         )
         _merge_private_kernel[(n,)](
             plan["start"],
+            plan["req_ids"],
+            num_nodes_ptr,
+            attn_scale_ptr,
             prefix_indices,
             prefix_scores,
             anc_slots,
             anc_scores,
             selected,
             lengths,
+            N_REQ=n_req,
+            HAS_NUM_NODES=has_num_nodes,
+            HAS_ATTN_SCALE=has_attn_scale,
             RATIO=ratio,
             MAX_Q=max_q,
             TOPK=topk,
@@ -389,4 +436,12 @@ def merge_a5_tree_indexer_topk(
     order = all_scores.topk(topk, dim=-1).indices
     selected = all_slots.gather(1, order).to(torch.int32)
     lengths = (selected >= 0).sum(dim=-1, keepdim=True, dtype=torch.int32)
+    if has_num_nodes or has_attn_scale:
+        row_valid = torch.ones((n, 1), dtype=torch.bool, device=device)
+        if has_num_nodes:
+            row_valid = row_valid & (num_nodes.index_select(0, plan["req_ids"]).unsqueeze(1) > 0)
+        if has_attn_scale:
+            row_valid = row_valid & (attn_scale.view(1, 1) != 0)
+        selected = torch.where(row_valid, selected, -1)
+        lengths = torch.where(row_valid, lengths, 0)
     return selected.unsqueeze(1).contiguous(), lengths

@@ -45,6 +45,7 @@ from vllm_ascend.ops.rope_dsv4 import (
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 from vllm_ascend.ops.tree_race import C2_ENABLED as _A5_C2_ENABLED, c2_proj as _a5_c2_proj
 _A5_IDLE_DP_ZERO_ATTN = os.environ.get("VLLM_ASCEND_A5_IDLE_DP_ZERO_ATTN", "0").strip() == "1"
+_A5_TREE_VALID_MASK = os.environ.get("VLLM_ASCEND_A5_TREE_VALID_MASK", "0").strip() == "1"
 _A5_TREE_DSA_OVERLAP = os.environ.get("VLLM_ASCEND_A5_TREE_DSA_OVERLAP", "0").strip() == "1"
 _STATIC_SMLA_META = os.environ.get("VLLM_ASCEND_STATIC_SMLA_META", "0").strip() == "1"
 _A5_TREE_SKIP_LINEAR_METADATA = os.environ.get("VLLM_ASCEND_A5_TREE_SKIP_LINEAR_METADATA", "0").strip() == "1"
@@ -1337,18 +1338,22 @@ class AscendDSAV41Impl:
 
         ori_key = ("a5_ori_idx", w_swa, swa_alloc.lane_stride, swa_bs, attn.window_size)
         if ori_key not in shared:
+            _valid_num_nodes = plan.get("num_nodes") if _A5_TREE_VALID_MASK else None
+            _valid_attn_scale = None
+            if _A5_IDLE_DP_ZERO_ATTN:
+                from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+                _valid_attn_scale = get_a5_idle_dp_attn_scale(q.device)
             _ori_indices, _ori_lengths = build_a5_tree_ori_indices(
                 plan,
                 w_swa,
                 swa_alloc.lane_stride,
                 storage_bs=swa_bs,
                 window_size=attn.window_size,
+                num_nodes=_valid_num_nodes,
+                attn_scale=_valid_attn_scale if _A5_TREE_VALID_MASK else None,
             )
-            if _A5_IDLE_DP_ZERO_ATTN:
-                from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
-                _attn_scale = get_a5_idle_dp_attn_scale(q.device)
-                if _attn_scale is not None:
-                    _ori_lengths = _ori_lengths * _attn_scale
+            if not _A5_TREE_VALID_MASK and _A5_IDLE_DP_ZERO_ATTN and _valid_attn_scale is not None:
+                _ori_lengths = _ori_lengths * _valid_attn_scale
             shared[ori_key] = (_ori_indices, _ori_lengths)
         ori_indices, ori_lengths = shared[ori_key]
 
@@ -1362,6 +1367,11 @@ class AscendDSAV41Impl:
                 )
             cmp_cache, idx_caches, long_alloc, cmp_bt, w_cmp = shared[source_key]
             if self.role.is_index_source:
+                _valid_num_nodes = plan.get("num_nodes") if _A5_TREE_VALID_MASK else None
+                _valid_attn_scale = None
+                if _A5_IDLE_DP_ZERO_ATTN:
+                    from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
+                    _valid_attn_scale = get_a5_idle_dp_attn_scale(q.device)
                 _cmp_indices, _cmp_lengths = attn.indexer.select_tree_a5(
                     hidden,
                     qr,
@@ -1374,12 +1384,11 @@ class AscendDSAV41Impl:
                     self.role,
                     self.topology,
                     plan,
+                    num_nodes=_valid_num_nodes,
+                    attn_scale=_valid_attn_scale if _A5_TREE_VALID_MASK else None,
                 )
-                if _A5_IDLE_DP_ZERO_ATTN and _cmp_lengths is not None:
-                    from vllm_ascend.ascend_forward_context import get_a5_idle_dp_attn_scale
-                    _attn_scale = get_a5_idle_dp_attn_scale(q.device)
-                    if _attn_scale is not None:
-                        _cmp_lengths = _cmp_lengths * _attn_scale
+                if not _A5_TREE_VALID_MASK and _A5_IDLE_DP_ZERO_ATTN and _cmp_lengths is not None and _valid_attn_scale is not None:
+                    _cmp_lengths = _cmp_lengths * _valid_attn_scale
                 shared["a5_long_sel"] = (_cmp_indices, _cmp_lengths)
             cmp_indices, cmp_lengths = shared["a5_long_sel"]
 

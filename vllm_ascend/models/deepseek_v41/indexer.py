@@ -278,6 +278,9 @@ class DeepseekV41Indexer(nn.Module):
         role,
         topology,
         plan,
+        *,
+        num_nodes=None,
+        attn_scale=None,
     ):
         """A5 MXFP4 prefix-only QLI/QSLI (mask_mode=0) + emitting private-ancestor Top-K."""
         from vllm_ascend.ops import packaged_attention as ops
@@ -301,6 +304,8 @@ class DeepseekV41Indexer(nn.Module):
                     alloc.storage_block_size,
                     ratio,
                     topk=self.index_topk,
+                    num_nodes=num_nodes,
+                    attn_scale=attn_scale,
                 )
             return cache[key]
 
@@ -426,6 +431,8 @@ class DeepseekV41Indexer(nn.Module):
             k_cache,
             s_cache,
             topk=self.index_topk,
+            num_nodes=num_nodes,
+            attn_scale=attn_scale,
         )
 
     def select_projected(

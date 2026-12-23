@@ -276,6 +276,7 @@ def _build_plan(num_tokens: int, device) -> dict | None:
         "prefix_lens": prefix_lens,
         "query_start_loc": host_qsl,
         "depths": depths,
+        "num_nodes": layout["num_nodes"],
         "ancestors": ancestor_ids,
         "hidden_ids": hidden_ids,
         "max_q": depth_limit + 1,
